@@ -334,11 +334,9 @@ const createWakeDispatcher = (
     }
 
     if (coolingDown.size >= MAX_WAKE_RECIPIENTS) {
-      const oldest = coolingDown.keys().next().value;
+      diagnose("overloaded");
 
-      if (oldest !== undefined) {
-        cancel(oldest);
-      }
+      return;
     }
 
     const timer = setTimeout(() => {
