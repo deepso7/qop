@@ -1,12 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { decodeBase64, encodeMailboxResponseV1 } from "@qop/protocol";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { openMailboxStore } from "../src/store.ts";
+import { openMailboxStore, PUSH_TARGET_TTL_MS } from "../src/store.ts";
 
 const tempDirs: string[] = [];
 
@@ -39,7 +40,7 @@ describe("mailbox store", () => {
       const id1 = "c56a4180-65aa-42ec-a945-5fd21dec0538";
       const id2 = "d56a4180-65aa-42ec-a945-5fd21dec0538";
 
-      const ids = await Effect.runPromise(
+      const first = await Effect.runPromise(
         store.deposit(
           [
             {
@@ -61,13 +62,14 @@ describe("mailbox store", () => {
         )
       );
 
-      expect(ids).toEqual([
+      expect(first.items).toEqual([
         { id: id1, recipientDeviceKey: bobKey },
         { id: id2, recipientDeviceKey: bobKey },
       ]);
+      expect([...first.insertedRecipients]).toEqual([bobKey]);
 
       // Retrying with newly-sealed HPKE bytes keeps the first envelope idempotently.
-      const reSealedIds = await Effect.runPromise(
+      const reSealed = await Effect.runPromise(
         store.deposit(
           [
             {
@@ -82,7 +84,9 @@ describe("mailbox store", () => {
         )
       );
 
-      expect(reSealedIds).toEqual([{ id: id1, recipientDeviceKey: bobKey }]);
+      expect(reSealed.items).toEqual([{ id: id1, recipientDeviceKey: bobKey }]);
+      // Idempotent retries insert nothing, so they must not trigger push alerts.
+      expect(reSealed.insertedRecipients.size).toBe(0);
 
       const fetched = await Effect.runPromise(
         store.fetch(bobKey, 10, 128 * 1024, 1020)
@@ -184,7 +188,8 @@ describe("mailbox store", () => {
         )
       );
 
-      expect(partial).toEqual([
+      expect([...partial.insertedRecipients]).toEqual([bobSecondKey]);
+      expect(partial.items).toEqual([
         {
           id: "33333333-3333-4333-8333-333333333333",
           recipientDeviceKey: bobSecondKey,
@@ -245,7 +250,7 @@ describe("mailbox store", () => {
         )
       );
 
-      expect(afterExpiry).toEqual([
+      expect(afterExpiry.items).toEqual([
         {
           id: "33333333-3333-4333-8333-333333333333",
           recipientDeviceKey: bobKey,
@@ -253,6 +258,123 @@ describe("mailbox store", () => {
       ]);
     } finally {
       store.close();
+    }
+  });
+
+  it("migrates v1 databases and manages expiring push targets safely", async () => {
+    const dir = await makeTempDir();
+    const v1 = new DatabaseSync(path.join(dir, "mailbox.db"));
+
+    v1.exec(`
+      CREATE TABLE envelopes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient_device_key TEXT NOT NULL,
+        sender_device_key TEXT NOT NULL,
+        sender_qid TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        envelope BLOB NOT NULL,
+        stored_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        UNIQUE (recipient_device_key, sender_device_key, message_id)
+      ) STRICT;
+      INSERT INTO envelopes VALUES
+        (1, '${bobKey}', '${aliceKey}', '1', 'c56a4180-65aa-42ec-a945-5fd21dec0538', x'01020304', 0, 5000);
+      PRAGMA user_version = 1;
+    `);
+    v1.close();
+
+    const apnsToken = "AB".repeat(32);
+    const store = await Effect.runPromise(openMailboxStore(dir));
+    const run = Effect.runPromise;
+
+    try {
+      // v1 envelopes survive the migration.
+      expect(await run(store.hasPendingEnvelopes(bobKey, 1000))).toBe(true);
+      expect(await run(store.hasPendingEnvelopes(bobKey, 5000))).toBe(false);
+      expect(await run(store.hasPendingEnvelopes(carolKey, 1000))).toBe(false);
+
+      await run(
+        store.registerPush(bobKey, { platform: "apns", token: apnsToken }, 0)
+      );
+
+      expect(await run(store.pushTarget(bobKey, 1))).toEqual({
+        platform: "apns",
+        token: apnsToken.toLowerCase(),
+      });
+
+      // Bob re-registers on FCM; a late APNs "unregistered" for the old token is a no-op.
+      await run(
+        store.registerPush(bobKey, { platform: "fcm", token: "Fcm:Tok" }, 10)
+      );
+      await run(
+        store.removePush(bobKey, { platform: "apns", token: apnsToken })
+      );
+      await run(
+        store.removePush(bobKey, { platform: "fcm", token: "fcm:tok" })
+      );
+
+      expect(await run(store.pushTarget(bobKey, 20))).toEqual({
+        platform: "fcm",
+        token: "Fcm:Tok",
+      });
+
+      await run(
+        store.removePush(bobKey, { platform: "fcm", token: "Fcm:Tok" })
+      );
+      expect(await run(store.pushTarget(bobKey, 20))).toBeUndefined();
+
+      // Mixed-case APNs tokens match their normalized row.
+      await run(
+        store.registerPush(carolKey, { platform: "apns", token: apnsToken }, 0)
+      );
+      await run(
+        store.removePush(carolKey, {
+          platform: "apns",
+          token: apnsToken.toLowerCase(),
+        })
+      );
+      expect(await run(store.pushTarget(carolKey, 1))).toBeUndefined();
+
+      await run(
+        store.registerPush(aliceKey, { platform: "fcm", token: "a" }, 0)
+      );
+      await run(store.unregisterPush(aliceKey));
+      expect(await run(store.pushTarget(aliceKey, 1))).toBeUndefined();
+
+      // Targets expire after the TTL and are reclaimed by pruneExpired.
+      await run(
+        store.registerPush(aliceKey, { platform: "fcm", token: "a" }, 0)
+      );
+      expect(
+        await run(store.pushTarget(aliceKey, PUSH_TARGET_TTL_MS - 1))
+      ).toBeDefined();
+      expect(
+        await run(store.pushTarget(aliceKey, PUSH_TARGET_TTL_MS))
+      ).toBeUndefined();
+    } finally {
+      store.close();
+    }
+
+    // Registrations persist across reopen until pruned.
+    const reopened = await Effect.runPromise(openMailboxStore(dir));
+
+    try {
+      expect(await run(reopened.pushTarget(aliceKey, 1))).toEqual({
+        platform: "fcm",
+        token: "a",
+      });
+
+      await run(reopened.pruneExpired(PUSH_TARGET_TTL_MS));
+
+      const raw = new DatabaseSync(path.join(dir, "mailbox.db"));
+      const count = raw.prepare("SELECT COUNT(*) AS n FROM push_targets").get();
+      const version = raw.prepare("PRAGMA user_version").get();
+      raw.close();
+
+      expect(count?.n).toBe(0);
+      expect(version?.user_version).toBe(2);
+    } finally {
+      reopened.close();
     }
   });
 });

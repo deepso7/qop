@@ -9,12 +9,17 @@ import { deviceKeyFromPeerId, Hex32, PeerId } from "@qop/identity";
 import {
   depositToMailbox,
   drainMailbox,
+  exchangeMailbox,
   MAILBOX_PROTOCOL,
   PAIR_PROTOCOL,
   parseMailboxAddrs,
   SYNC_PROTOCOL,
 } from "@qop/protocol";
-import type { MailboxPeer, SyncInboxItem } from "@qop/protocol";
+import type {
+  MailboxPeer,
+  MailboxPushTarget,
+  SyncInboxItem,
+} from "@qop/protocol";
 import { Effect, Schema } from "effect";
 import { create } from "zustand";
 import type { StoreApi } from "zustand";
@@ -118,10 +123,16 @@ interface P2pActions {
     target: ConnectTarget
   ) => Promise<{ readonly peerId: string } | undefined>;
   readonly pairWaitPeerReady: (peerId: string) => Promise<void>;
+  /** Register this device's push token with every configured mailbox; resolves to the mailbox peer IDs that accepted it. */
+  readonly registerMailboxPush: (
+    target: MailboxPushTarget
+  ) => Promise<readonly string[]>;
   readonly retryMessage: (id: string, contactQid?: string) => Promise<void>;
   readonly sendMessage: (contact: Contact, text: string) => string;
   readonly start: () => Promise<void>;
   readonly stop: () => Promise<void>;
+  /** Best-effort push opt-out on logout; bounded and never rejects. */
+  readonly unregisterMailboxPush: () => Promise<void>;
 }
 
 type P2pStore = P2pActions & P2pState;
@@ -172,6 +183,7 @@ const errorMessage = (error: Error | string) =>
   error instanceof Error ? error.message : String(error);
 
 const PEER_LOOKUP_CACHE_TTL_MS = 60_000;
+const MAILBOX_UNREGISTER_TIMEOUT_MS = 3000;
 const PEER_LOOKUP_CACHE_MAX = 256;
 const PEER_LOOKUP_MAX_CONCURRENT = 4;
 
@@ -303,7 +315,9 @@ export const createP2pStore = ({
   let chatCipher: ChatCipher | undefined;
   let unsubscribe: Unsubscribe[] = [];
   let generation = 0;
+  let pushRegisterDisabled = false;
   const inFlightJobs = new Set<Promise<unknown>>();
+  const inFlightPushExchanges = new Map<string, Set<Promise<unknown>>>();
   /** Peer IDs currently dialed by outbox sends/handoffs -> originating message keys. */
   const outboxDialingPeers = new Map<string, Set<string>>();
   let outbox: ReturnType<typeof createMobileOutbox> | undefined;
@@ -2048,6 +2062,65 @@ export const createP2pStore = ({
       await activeEndpoint.waitPeerReady(peerId, { timeoutMs: 15_000 });
     },
 
+    registerMailboxPush: (target) => {
+      const activeEndpoint = endpoint;
+      const mailboxes = getConfiguredMailboxes();
+
+      if (pushRegisterDisabled || !activeEndpoint || mailboxes.length === 0) {
+        return Promise.resolve([]);
+      }
+
+      const startGeneration = generation;
+
+      const registerWith = async (peer: MailboxPeer) => {
+        const stream = await openMailboxStream(activeEndpoint, peer);
+
+        if (!isCurrentGeneration(startGeneration) || pushRegisterDisabled) {
+          stream.reset();
+
+          return;
+        }
+
+        // exchangeMailbox resets the stream on failure or timeout.
+        const exchange = Effect.runPromise(
+          exchangeMailbox(stream, { ...target, type: "register-push", v: 1 })
+        );
+
+        let peerExchanges = inFlightPushExchanges.get(peer.peerId);
+
+        if (!peerExchanges) {
+          peerExchanges = new Set();
+          inFlightPushExchanges.set(peer.peerId, peerExchanges);
+        }
+
+        peerExchanges.add(exchange);
+
+        try {
+          const response = await exchange;
+
+          return response.type === "push-registered" ? peer.peerId : undefined;
+        } finally {
+          peerExchanges.delete(exchange);
+
+          if (peerExchanges.size === 0) {
+            inFlightPushExchanges.delete(peer.peerId);
+          }
+        }
+      };
+
+      return trackJob(
+        (async () => {
+          const results = await Promise.allSettled(mailboxes.map(registerWith));
+
+          return results.flatMap((result) =>
+            result.status === "fulfilled" && result.value !== undefined
+              ? [result.value]
+              : []
+          );
+        })()
+      );
+    },
+
     retryMessage: async (id, contactQid) => {
       if (!(await ensureRunning(get))) {
         return;
@@ -2135,6 +2208,7 @@ export const createP2pStore = ({
 
       const startGeneration = generation + 1;
       generation = startGeneration;
+      pushRegisterDisabled = false;
       set({ connection: { status: "starting" } });
 
       try {
@@ -2515,11 +2589,65 @@ export const createP2pStore = ({
 
     stop: async () => {
       generation += 1;
+      pushRegisterDisabled = false;
       const activeEndpoint = endpoint;
       cleanupEndpoint(activeEndpoint);
       activeEndpoint?.close();
       set(initialState);
       await waitForInFlightJobs();
+    },
+
+    unregisterMailboxPush: async () => {
+      pushRegisterDisabled = true;
+      const activeEndpoint = endpoint;
+      const mailboxes = getConfiguredMailboxes();
+
+      if (!activeEndpoint || mailboxes.length === 0) {
+        return;
+      }
+
+      const unregisterFrom = (peer: MailboxPeer) => {
+        const pending = inFlightPushExchanges.get(peer.peerId);
+
+        // Wait only for this mailbox's own in-flight register-push so a stalled
+        // mailbox cannot starve unregister-push to responsive mailboxes.
+        const waitPending = pending
+          ? Effect.tryPromise(() => Promise.allSettled(pending)).pipe(
+              Effect.ignore
+            )
+          : Effect.void;
+
+        return waitPending.pipe(
+          Effect.andThen(
+            Effect.tryPromise(async (signal) => {
+              const stream = await openMailboxStream(activeEndpoint, peer);
+
+              // Timed out while dialing: drop the late stream instead of leaking it.
+              if (signal.aborted) {
+                stream.reset();
+                throw new Error("Mailbox unregister timed out");
+              }
+
+              return stream;
+            })
+          ),
+          Effect.flatMap((stream) =>
+            exchangeMailbox(stream, { type: "unregister-push", v: 1 })
+          ),
+          // One unreachable mailbox must not interrupt the others.
+          Effect.ignore
+        );
+      };
+
+      await Effect.runPromise(
+        Effect.forEach(mailboxes, unregisterFrom, {
+          concurrency: "unbounded",
+          discard: true,
+        }).pipe(
+          Effect.timeout(`${MAILBOX_UNREGISTER_TIMEOUT_MS} millis`),
+          Effect.ignore
+        )
+      );
     },
   }));
 

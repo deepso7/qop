@@ -16,10 +16,16 @@ import {
 import { Effect } from "effect";
 import { bytesToHex } from "viem";
 import type { Hex } from "viem";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadOrCreateKey } from "../src/main.ts";
-import { createDeviceAuthorizer, startMailboxServer } from "../src/server.ts";
+import { PushProviderError } from "../src/push.ts";
+import type { PushResult, PushSend } from "../src/push.ts";
+import {
+  createDeviceAuthorizer,
+  createMailboxHandler,
+  startMailboxServer,
+} from "../src/server.ts";
 import type { MailboxRegistry } from "../src/server.ts";
 import { openMailboxStore } from "../src/store.ts";
 
@@ -312,5 +318,189 @@ describe("mailbox server hardening and transport", () => {
       server.close();
       store.close();
     }
+  });
+});
+
+const sent = () => Promise.resolve<PushResult>("sent");
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+describe("mailbox push alerts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("registers targets and coalesces alerts per recipient", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const dir = await makeTempDir();
+    const store = await Effect.runPromise(openMailboxStore(dir));
+    const alice = makeIdentity();
+    const bob = makeIdentity();
+    const carol = makeIdentity();
+    const apnsToken = "ab".repeat(32);
+    const nowMs = 1_000_000;
+    let apnsResult: () => Promise<PushResult> = sent;
+    const apns = vi.fn<PushSend>(() => apnsResult());
+    const close = vi.fn();
+
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+
+    const handler = createMailboxHandler({
+      now: () => nowMs,
+      registry: makeMockRegistry(
+        new Map([
+          [alice.deviceKeyHex, 1n],
+          [bob.deviceKeyHex, 2n],
+          [carol.deviceKeyHex, 3n],
+        ])
+      ),
+      store,
+      wake: { apns, close },
+    });
+
+    const cipher = createChatCipher(alice.secret);
+    let messages = 0;
+
+    const deposit = async (
+      recipient: ReturnType<typeof makeIdentity>,
+      id = crypto.randomUUID()
+    ) => {
+      messages += 1;
+
+      const frame = {
+        fromHandle: "alice",
+        id,
+        sentAt: messages,
+        text: "hi",
+        v: 1 as const,
+      };
+
+      return Effect.runPromise(
+        handler.handleAuthorized(alice.deviceKeyHex, "1", {
+          items: [
+            {
+              envelope: encodeBase64(
+                await cipher.seal(frame, recipient.publicKey)
+              ),
+              id,
+              recipientDeviceKey: recipient.deviceKeyHex,
+            },
+          ],
+          type: "deposit",
+          v: 1,
+        })
+      );
+    };
+
+    const request = (
+      caller: ReturnType<typeof makeIdentity>,
+      body: Parameters<typeof handler.handleAuthorized>[2]
+    ) =>
+      Effect.runPromise(
+        handler.handleAuthorized(caller.deviceKeyHex, "2", body)
+      );
+
+    try {
+      // Unconfigured platforms are refused; unregistering always succeeds.
+      expect(
+        await request(bob, {
+          platform: "fcm",
+          token: "fcm-token",
+          type: "register-push",
+          v: 1,
+        })
+      ).toEqual({ reason: "unavailable", type: "error", v: 1 });
+
+      // Carol has no target: no alert, and no cooldown that would delay a later one.
+      await deposit(carol);
+      await settle();
+      expect(apns).not.toHaveBeenCalled();
+
+      expect(
+        await request(bob, {
+          platform: "apns",
+          token: apnsToken,
+          type: "register-push",
+          v: 1,
+        })
+      ).toEqual({ type: "push-registered", v: 1 });
+
+      await request(carol, {
+        platform: "apns",
+        token: "cd".repeat(32),
+        type: "register-push",
+        v: 1,
+      });
+      await deposit(carol);
+      await settle();
+      expect(apns).toHaveBeenLastCalledWith("cd".repeat(32));
+
+      // First deposit alerts immediately; later ones (and retries) coalesce.
+      const firstId = crypto.randomUUID();
+      await deposit(bob, firstId);
+      await deposit(bob, firstId);
+      await deposit(bob);
+      await settle();
+      expect(apns.mock.calls.filter(([t]) => t === apnsToken)).toHaveLength(1);
+
+      // Follow-up after the cooldown while envelopes are still pending.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(apns.mock.calls.filter(([t]) => t === apnsToken)).toHaveLength(2);
+
+      // A queued follow-up is skipped once Bob has drained everything.
+      await deposit(bob);
+      await settle();
+      expect(apns.mock.calls.filter(([t]) => t === apnsToken)).toHaveLength(2);
+
+      const fetched = await Effect.runPromise(
+        store.fetch(bob.deviceKeyHex, 16, 128 * 1024, nowMs)
+      );
+
+      await Effect.runPromise(
+        store.ack(
+          bob.deviceKeyHex,
+          fetched.items.map((item) => item.seq)
+        )
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(apns.mock.calls.filter(([t]) => t === apnsToken)).toHaveLength(2);
+
+      // Provider failures keep the deposit and log only safe diagnostics.
+      await vi.advanceTimersByTimeAsync(60_000);
+      apnsResult = () =>
+        Promise.reject(new PushProviderError({ diagnostic: "HTTP 500 Busy" }));
+      const failedAlertDeposit = await deposit(bob);
+
+      expect(failedAlertDeposit.type).toBe("deposited");
+      await settle();
+      expect(stderr).toHaveBeenCalledWith(
+        "qop-mailbox push apns failed: HTTP 500 Busy\n"
+      );
+      expect(String(stderr.mock.calls)).not.toContain(apnsToken);
+
+      // "unregistered" removes the target; later deposits do not alert.
+      await vi.advanceTimersByTimeAsync(60_000);
+      apnsResult = () => Promise.resolve("unregistered");
+      await deposit(bob);
+      await settle();
+      expect(
+        await Effect.runPromise(store.pushTarget(bob.deviceKeyHex, nowMs))
+      ).toBeUndefined();
+
+      // Unregister cancels a pending cooldown and clears the target.
+      expect(await request(carol, { type: "unregister-push", v: 1 })).toEqual({
+        type: "push-unregistered",
+        v: 1,
+      });
+      expect(
+        await Effect.runPromise(store.pushTarget(carol.deviceKeyHex, nowMs))
+      ).toBeUndefined();
+    } finally {
+      handler.close();
+      store.close();
+    }
+
+    expect(close).toHaveBeenCalledOnce();
   });
 });

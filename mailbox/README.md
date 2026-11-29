@@ -42,3 +42,21 @@ qop-mailbox addr=/ip4/0.0.0.0/udp/19877/quic-v1/p2p/12D3KooW...
 | `QOP_RELAY_ADDRS` | empty | Optional minip2p relay multiaddrs for NAT traversal |
 | `QOP_MAILBOX_DATA_DIR` | `~/.qop-mailbox` | Directory for `mailbox.key` and `mailbox.db` |
 | `QOP_MAILBOX_TTL_DAYS` | `30` | Envelope retention window before automatic expiry |
+
+## Mobile push alerts (optional)
+
+When a device registers a push target (`register-push`), the mailbox sends a content-free visible alert ("qop · New message") after storing new envelopes for it. Alerts never include senders, message IDs, or envelopes; the app fetches and decrypts as usual when opened. Per device, the first deposit alerts immediately and further deposits within 60 seconds collapse into one follow-up, sent only if envelopes are still pending. Registrations expire after 90 days unless refreshed, and are dropped when the provider reports the token as unregistered.
+
+Configure either provider (or both). Leaving a provider unset disables it, and `register-push` for that platform returns `unavailable`. Partial or invalid configuration fails at startup.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `QOP_APNS_KEY_FILE` | unset | APNs auth key (`.p8`, P-256) |
+| `QOP_APNS_KEY_ID` | unset | APNs key ID |
+| `QOP_APNS_TEAM_ID` | unset | Apple developer team ID |
+| `QOP_APNS_TOPIC` | unset | iOS app bundle ID |
+| `QOP_APNS_ENVIRONMENT` | `production` | `production` or `development` (sandbox) |
+| `QOP_FCM_SERVICE_ACCOUNT_FILE` | unset | Firebase service account JSON (needs `cloudmessaging.messages.create` permission) |
+| `QOP_FCM_PROJECT_ID` | from service account | Firebase project ID override |
+
+On mobile, opt in at build time with `EXPO_PUBLIC_QOP_MAILBOX_PUSH=1` and `EXPO_PUBLIC_QOP_MAILBOX_ADDRS` (plus `GOOGLE_SERVICES_JSON` pointing to the Firebase config file for Android). Provider failures leave deposits intact and log a rate-limited diagnostic to stderr without tokens or credentials.

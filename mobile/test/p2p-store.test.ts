@@ -1055,6 +1055,24 @@ describe("connectTo", () => {
   });
 });
 
+const emptyFetch = () =>
+  Effect.runSync(
+    encodeMailboxResponseV1({
+      hasMore: false,
+      items: [],
+      type: "messages",
+      v: 1,
+    })
+  );
+
+const reply = (type: "push-registered" | "push-unregistered") =>
+  Effect.runSync(encodeMailboxResponseV1({ type, v: 1 }));
+
+const unavailable = () =>
+  Effect.runSync(
+    encodeMailboxResponseV1({ reason: "unavailable", type: "error", v: 1 })
+  );
+
 describe("mailbox fallback and drain", () => {
   const PEER_MAILBOX = "12D3KooWMailboxTestPeerId11111111111111111111111111";
 
@@ -1082,7 +1100,7 @@ describe("mailbox fallback and drain", () => {
       connId: 99,
       peerId: PEER_MAILBOX,
       protocolId: MAILBOX_PROTOCOL,
-      read: () => {
+      read: (): Promise<Uint8Array | undefined> => {
         const chunk = replyChunks[readIndex];
         readIndex += 1;
 
@@ -1537,5 +1555,257 @@ describe("mailbox fallback and drain", () => {
     } finally {
       await store.getState().stop();
     }
+  });
+
+  describe("push registration", () => {
+    const PEER_MAILBOX_2 =
+      "12D3KooWMailboxTestPeerId22222222222222222222222222";
+
+    const APNS_TARGET = { platform: "apns", token: "ab".repeat(32) } as const;
+
+    type MailboxStream = ReturnType<typeof makeMailboxStream>;
+
+    /** Store wired to two mailboxes; `openStream` defaults to answering fetches and push requests. */
+    const createPushStore = (
+      respond: (peerId: string, request: MailboxRequest) => Uint8Array
+    ) => {
+      const requests: { peerId: string; type: MailboxRequest["type"] }[] = [];
+
+      const openStream = vi.fn((peerId: string): Promise<MailboxStream> =>
+        Promise.resolve(
+          makeMailboxStream((request) => {
+            if (request.type === "fetch") {
+              return emptyFetch();
+            }
+
+            requests.push({ peerId, type: request.type });
+
+            return respond(peerId, request);
+          })
+        )
+      );
+
+      const store = createP2pStore({
+        createEndpoint: () => ({
+          bindAppState: () => () => {},
+          endpoint: {
+            activeReservation: () => {},
+            close: () => Promise.resolve(closeReport),
+            connect: vi.fn<P2pEndpoint["connect"]>(),
+            connectedPeers: () => [PEER_MAILBOX, PEER_MAILBOX_2],
+            disconnect: vi.fn(),
+            isPeerReady: () => true,
+            on: () => () => {},
+            onClose: () => () => {},
+            // SAFETY: Test double implements the Stream methods used by mailbox I/O.
+            openStream: openStream as never,
+            path: () => {},
+            waitPeerReady: (peerId) =>
+              Promise.resolve({ peerId, protocols: [MAILBOX_PROTOCOL] }),
+          },
+        }),
+        getIdentityHandle: () => "alice",
+        loadDeviceSecretKey: () => Effect.succeed(new Uint8Array(32).fill(2)),
+        lookupDeviceKey,
+        lookupHandle,
+        mailboxes: [PEER_MAILBOX, PEER_MAILBOX_2].map((peerId) => ({
+          addr: `/ip4/127.0.0.1/udp/4001/quic-v1/p2p/${peerId}`,
+          peerId,
+        })),
+        performSend: vi.fn<typeof performSend>(),
+        randomUUID: () => crypto.randomUUID(),
+      });
+
+      return { openStream, requests, store };
+    };
+
+    it("returns the mailboxes that accepted the push token", async () => {
+      const { requests, store } = createPushStore((peerId) =>
+        peerId === PEER_MAILBOX ? reply("push-registered") : unavailable()
+      );
+
+      try {
+        await store.getState().start();
+
+        const registered = await store
+          .getState()
+          .registerMailboxPush(APNS_TARGET);
+
+        expect(registered).toEqual([PEER_MAILBOX]);
+        expect(requests).toEqual(
+          expect.arrayContaining([
+            { peerId: PEER_MAILBOX, type: "register-push" },
+            { peerId: PEER_MAILBOX_2, type: "register-push" },
+          ])
+        );
+      } finally {
+        await store.getState().stop();
+      }
+    });
+
+    it("registers with every mailbox and returns nothing when stopped", async () => {
+      const { store } = createPushStore(() => reply("push-registered"));
+
+      await expect(
+        store.getState().registerMailboxPush(APNS_TARGET)
+      ).resolves.toEqual([]);
+
+      try {
+        await store.getState().start();
+
+        const registered = await store
+          .getState()
+          .registerMailboxPush(APNS_TARGET);
+
+        expect(registered).toEqual([PEER_MAILBOX, PEER_MAILBOX_2]);
+      } finally {
+        await store.getState().stop();
+      }
+    });
+
+    it("resets streams opened after the session generation changed", async () => {
+      const { openStream, requests, store } = createPushStore(() =>
+        reply("push-registered")
+      );
+
+      const late = makeMailboxStream(() => reply("push-registered"));
+      const opened = Promise.withResolvers<MailboxStream>();
+
+      await store.getState().start();
+      await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(2));
+      openStream.mockReturnValue(opened.promise);
+
+      const registering = store.getState().registerMailboxPush(APNS_TARGET);
+      await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(4));
+      const stopping = store.getState().stop();
+      opened.resolve(late);
+
+      await expect(registering).resolves.toEqual([]);
+      await stopping;
+      expect(late.reset).toHaveBeenCalled();
+      expect(requests).toEqual([]);
+    });
+
+    it("sends unregister-push to every mailbox on logout", async () => {
+      const { requests, store } = createPushStore(() =>
+        reply("push-unregistered")
+      );
+
+      try {
+        await store.getState().start();
+        await store.getState().unregisterMailboxPush();
+
+        expect(requests).toEqual(
+          expect.arrayContaining([
+            { peerId: PEER_MAILBOX, type: "unregister-push" },
+            { peerId: PEER_MAILBOX_2, type: "unregister-push" },
+          ])
+        );
+      } finally {
+        await store.getState().stop();
+      }
+    });
+
+    it("never rejects or hangs when mailboxes fail or stall", async () => {
+      const { openStream, store } = createPushStore(() => unavailable());
+
+      try {
+        await store.getState().start();
+        await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(2));
+        openStream
+          .mockRejectedValueOnce(new Error("unreachable"))
+          .mockReturnValueOnce(Promise.withResolvers<never>().promise);
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const unregistering = store.getState().unregisterMailboxPush();
+        await vi.advanceTimersByTimeAsync(3000);
+
+        await expect(unregistering).resolves.toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+        await store.getState().stop();
+      }
+    });
+
+    it("settles in-flight registrations and blocks new ones before unregistering", async () => {
+      const { openStream, requests, store } = createPushStore((_peerId, req) =>
+        req.type === "register-push"
+          ? reply("push-registered")
+          : reply("push-unregistered")
+      );
+
+      const finishRegister = Promise.withResolvers<Uint8Array>();
+      const registerWritten = Promise.withResolvers<undefined>();
+
+      try {
+        await store.getState().start();
+        await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(2));
+
+        // Hold the first mailbox's register-push response open until we release it.
+        const slowRegisterStream = makeMailboxStream(() =>
+          reply("push-registered")
+        );
+
+        const origCloseWrite = slowRegisterStream.closeWrite;
+
+        slowRegisterStream.closeWrite = () => {
+          origCloseWrite();
+          requests.push({ peerId: PEER_MAILBOX, type: "register-push" });
+          registerWritten.resolve(undefined);
+        };
+
+        let readOnce = false;
+
+        slowRegisterStream.read = () => {
+          if (readOnce) {
+            return Promise.resolve(undefined);
+          }
+
+          readOnce = true;
+
+          return finishRegister.promise;
+        };
+
+        openStream.mockResolvedValueOnce(slowRegisterStream);
+
+        const registering = store.getState().registerMailboxPush(APNS_TARGET);
+        await registerWritten.promise;
+
+        const unregistering = store.getState().unregisterMailboxPush();
+
+        // Any new registration attempt after logout starts is rejected immediately.
+        await expect(
+          store.getState().registerMailboxPush(APNS_TARGET)
+        ).resolves.toEqual([]);
+
+        // Responsive mailbox 2 unregisters immediately while mailbox 1 waits on its own in-flight register-push.
+        await vi.waitFor(() =>
+          expect(
+            requests.filter(
+              (entry) =>
+                entry.peerId === PEER_MAILBOX_2 &&
+                entry.type === "unregister-push"
+            )
+          ).toHaveLength(1)
+        );
+        expect(
+          requests.filter(
+            (entry) =>
+              entry.peerId === PEER_MAILBOX && entry.type === "unregister-push"
+          )
+        ).toEqual([]);
+
+        finishRegister.resolve(reply("push-registered"));
+        await Promise.all([registering, unregistering]);
+
+        const types = requests
+          .filter((entry) => entry.peerId === PEER_MAILBOX)
+          .map((entry) => entry.type);
+
+        expect(types).toEqual(["register-push", "unregister-push"]);
+      } finally {
+        await store.getState().stop();
+      }
+    });
   });
 });
