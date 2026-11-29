@@ -43,6 +43,7 @@ export const useIdentityStore = createIdentityStore({
   registration: { deleteLocalRegistration, loadLocalRegistration },
   stopP2p: async () => {
     const { useP2pStore } = await import("./p2p-store");
+    await useP2pStore.getState().unregisterMailboxPush();
     await useP2pStore.getState().stop();
   },
 });

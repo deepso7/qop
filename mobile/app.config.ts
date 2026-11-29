@@ -67,21 +67,41 @@ const appVariant = getAppVariant();
 const variant = VARIANTS[appVariant];
 const iconRoot = `./assets/icons/${appVariant}`;
 
-export default withAndroidConfigurationChanges({
-  android: {
-    adaptiveIcon: {
-      backgroundColor: variant.backgroundColor,
-      foregroundImage: `${iconRoot}/android-foreground.png`,
-      monochromeImage: `${iconRoot}/android-monochrome.png`,
-    },
-    icon: `${iconRoot}/android-legacy.png`,
-    package: variant.identifier,
-    permissions: [
-      "android.permission.ACCESS_WIFI_STATE",
-      "android.permission.CHANGE_WIFI_MULTICAST_STATE",
-    ],
-    predictiveBackGestureEnabled: false,
+// Content-free mailbox push alerts are opt-in; Android also needs a Firebase config file.
+const mailboxPush = process.env.EXPO_PUBLIC_QOP_MAILBOX_PUSH === "1";
+const firebaseConfig = process.env.GOOGLE_SERVICES_JSON;
+
+const getApnsMode = () => {
+  const environment = process.env.QOP_APNS_ENVIRONMENT;
+
+  if (environment === "development" || environment === "production") {
+    return environment;
+  }
+
+  return appVariant === "development" ? "development" : "production";
+};
+
+const android: NonNullable<ExpoConfig["android"]> = {
+  adaptiveIcon: {
+    backgroundColor: variant.backgroundColor,
+    foregroundImage: `${iconRoot}/android-foreground.png`,
+    monochromeImage: `${iconRoot}/android-monochrome.png`,
   },
+  icon: `${iconRoot}/android-legacy.png`,
+  package: variant.identifier,
+  permissions: [
+    "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+  ],
+  predictiveBackGestureEnabled: false,
+};
+
+if (mailboxPush && firebaseConfig) {
+  android.googleServicesFile = firebaseConfig;
+}
+
+export default withAndroidConfigurationChanges({
+  android,
   experiments: {
     reactCompiler: true,
     typedRoutes: true,
@@ -123,6 +143,15 @@ export default withAndroidConfigurationChanges({
     ],
     "expo-font",
     "expo-image",
+    // Visible alert pushes only: no silent background pushes or headless tasks.
+    [
+      "expo-notifications",
+      {
+        enableBackgroundRemoteNotifications: false,
+        enableRemoteNotifications: mailboxPush,
+        mode: getApnsMode(),
+      },
+    ],
     "expo-secure-store",
     "expo-sqlite",
     [

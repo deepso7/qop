@@ -50,6 +50,7 @@ export {
   MAILBOX_MAX_DEPOSIT_ITEMS,
   MAILBOX_MAX_FETCH_LIMIT,
   MAILBOX_PROTOCOL,
+  MAILBOX_PUSH_CHANNEL_ID,
   MailboxAckedV1,
   MailboxAckV1,
   MailboxCodecError,
@@ -61,8 +62,12 @@ export {
   MailboxFetchV1,
   MailboxMessagesV1,
   MailboxMessageV1,
+  MailboxPushRegisteredV1,
+  MailboxPushUnregisteredV1,
+  MailboxRegisterPushV1,
   MailboxRequestV1,
   MailboxResponseV1,
+  MailboxUnregisterPushV1,
   MAX_MAILBOX_PAYLOAD_BYTES,
 } from "./mailbox.ts";
 
@@ -77,8 +82,14 @@ export type {
   MailboxFetchV1 as MailboxFetch,
   MailboxMessagesV1 as MailboxMessages,
   MailboxMessageV1 as MailboxMessage,
+  MailboxPushPlatform,
+  MailboxPushRegisteredV1 as MailboxPushRegistered,
+  MailboxPushTarget,
+  MailboxPushUnregisteredV1 as MailboxPushUnregistered,
+  MailboxRegisterPushV1 as MailboxRegisterPush,
   MailboxRequestV1 as MailboxRequest,
   MailboxResponseV1 as MailboxResponse,
+  MailboxUnregisterPushV1 as MailboxUnregisterPush,
 } from "./mailbox.ts";
 
 export {

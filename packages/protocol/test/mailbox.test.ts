@@ -117,6 +117,19 @@ describe("mailbox wire codecs and stream exchange", () => {
       },
       { limit: MAILBOX_MAX_FETCH_LIMIT, type: "fetch" as const, v: 1 as const },
       { seqs: [1, 2, 3], type: "ack" as const, v: 1 as const },
+      {
+        platform: "apns" as const,
+        token: "ab".repeat(32),
+        type: "register-push" as const,
+        v: 1 as const,
+      },
+      {
+        platform: "fcm" as const,
+        token: "fcm-token_1:APA91b.x",
+        type: "register-push" as const,
+        v: 1 as const,
+      },
+      { type: "unregister-push" as const, v: 1 as const },
     ];
 
     await Promise.all(
@@ -148,6 +161,8 @@ describe("mailbox wire codecs and stream exchange", () => {
         v: 1 as const,
       },
       { count: 2, type: "acked" as const, v: 1 as const },
+      { type: "push-registered" as const, v: 1 as const },
+      { type: "push-unregistered" as const, v: 1 as const },
       { reason: "quota" as const, type: "error" as const, v: 1 as const },
     ];
 
@@ -195,6 +210,21 @@ describe("mailbox wire codecs and stream exchange", () => {
         v: 1,
       },
       { extra: true, limit: 1, type: "fetch", v: 1 },
+      { platform: "apns", token: "zz".repeat(32), type: "register-push", v: 1 },
+      { platform: "apns", token: "ab".repeat(15), type: "register-push", v: 1 },
+      { platform: "apns", token: "abc", type: "register-push", v: 1 },
+      { platform: "fcm", token: "", type: "register-push", v: 1 },
+      { platform: "fcm", token: "a".repeat(4097), type: "register-push", v: 1 },
+      { platform: "fcm", token: "bad token", type: "register-push", v: 1 },
+      { platform: "webpush", token: "abc", type: "register-push", v: 1 },
+      {
+        extra: true,
+        platform: "fcm",
+        token: "abc",
+        type: "register-push",
+        v: 1,
+      },
+      { extra: true, type: "unregister-push", v: 1 },
     ];
 
     await Promise.all(
@@ -216,6 +246,24 @@ describe("mailbox wire codecs and stream exchange", () => {
     );
 
     expect(oversized._tag).toBe("Failure");
+
+    const badResponses = await Promise.all(
+      [
+        { extra: true, type: "push-registered", v: 1 },
+        { extra: true, type: "push-unregistered", v: 1 },
+      ].map((response) =>
+        Effect.runPromise(
+          decodeMailboxResponseV1(
+            new TextEncoder().encode(JSON.stringify(response))
+          ).pipe(Effect.result)
+        )
+      )
+    );
+
+    expect(badResponses.map((result) => result._tag)).toEqual([
+      "Failure",
+      "Failure",
+    ]);
 
     if (oversized._tag === "Failure") {
       expect(oversized.failure).toBeInstanceOf(MailboxCodecError);

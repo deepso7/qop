@@ -18,6 +18,9 @@ import { MAX_ACTIVE_DEVICES } from "./limits.ts";
  * - `fetch{limit}`: fetch up to `limit` pending envelopes for the caller's own
  *   device key, oldest-first by mailbox `seq`.
  * - `ack{seqs}`: delete persisted envelopes for the caller's own device key.
+ * - `register-push{platform, token}` / `unregister-push`: opt the caller's own
+ *   device into (or out of) content-free visible push alerts when the mailbox
+ *   stores new envelopes for it while offline.
  */
 export const MAILBOX_PROTOCOL = "/qop/mailbox/1";
 
@@ -26,6 +29,9 @@ export const MAX_MAILBOX_PAYLOAD_BYTES = 128 * 1024;
 export const MAILBOX_MAX_DEPOSIT_ITEMS = MAX_ACTIVE_DEVICES;
 export const MAILBOX_MAX_FETCH_LIMIT = 16;
 export const MAILBOX_MAX_ACK_SEQS = 16;
+
+/** Android notification channel ID used for mailbox push alerts. */
+export const MAILBOX_PUSH_CHANNEL_ID = "mailbox";
 
 const MAX_BASE64_ENVELOPE_CHARS = Math.ceil(MAX_CHAT_ENVELOPE_BYTES / 3) * 4;
 
@@ -140,10 +146,64 @@ export { MailboxAckV1Schema as MailboxAckV1 };
 
 export type MailboxAckV1 = typeof MailboxAckV1Schema.Type;
 
+// APNs device tokens are hex (currently 32 bytes; Apple allows growth).
+const ApnsToken = Schema.String.check(
+  Schema.isPattern(/^(?:[a-f0-9]{2}){16,128}$/iu, {
+    expected: "an APNs device token",
+  })
+);
+
+const FcmToken = Schema.String.check(
+  Schema.isBetweenLength(1, 4096),
+  Schema.isPattern(/^[\w.:-]+$/u, { expected: "an FCM registration token" })
+);
+
+export const MailboxRegisterPushV1Schema = Schema.Union([
+  Schema.Struct({
+    platform: Schema.Literal("apns"),
+    token: ApnsToken,
+    type: Schema.Literal("register-push"),
+    v: Schema.Literal(1),
+  }),
+  Schema.Struct({
+    platform: Schema.Literal("fcm"),
+    token: FcmToken,
+    type: Schema.Literal("register-push"),
+    v: Schema.Literal(1),
+  }),
+]).annotate({
+  messageUnexpectedKey: "Unexpected mailbox register-push field",
+});
+
+export { MailboxRegisterPushV1Schema as MailboxRegisterPushV1 };
+
+export type MailboxRegisterPushV1 = typeof MailboxRegisterPushV1Schema.Type;
+
+/** Provider address for a device's push alerts. */
+export type MailboxPushTarget = Pick<
+  MailboxRegisterPushV1,
+  "platform" | "token"
+>;
+
+export type MailboxPushPlatform = MailboxPushTarget["platform"];
+
+export const MailboxUnregisterPushV1Schema = Schema.Struct({
+  type: Schema.Literal("unregister-push"),
+  v: Schema.Literal(1),
+}).annotate({
+  messageUnexpectedKey: "Unexpected mailbox unregister-push field",
+});
+
+export { MailboxUnregisterPushV1Schema as MailboxUnregisterPushV1 };
+
+export type MailboxUnregisterPushV1 = typeof MailboxUnregisterPushV1Schema.Type;
+
 export const MailboxRequestV1Schema = Schema.Union([
   MailboxDepositV1Schema,
   MailboxFetchV1Schema,
   MailboxAckV1Schema,
+  MailboxRegisterPushV1Schema,
+  MailboxUnregisterPushV1Schema,
 ]);
 
 export { MailboxRequestV1Schema as MailboxRequestV1 };
@@ -216,6 +276,29 @@ export { MailboxAckedV1Schema as MailboxAckedV1 };
 
 export type MailboxAckedV1 = typeof MailboxAckedV1Schema.Type;
 
+export const MailboxPushRegisteredV1Schema = Schema.Struct({
+  type: Schema.Literal("push-registered"),
+  v: Schema.Literal(1),
+}).annotate({
+  messageUnexpectedKey: "Unexpected mailbox push-registered field",
+});
+
+export { MailboxPushRegisteredV1Schema as MailboxPushRegisteredV1 };
+
+export type MailboxPushRegisteredV1 = typeof MailboxPushRegisteredV1Schema.Type;
+
+export const MailboxPushUnregisteredV1Schema = Schema.Struct({
+  type: Schema.Literal("push-unregistered"),
+  v: Schema.Literal(1),
+}).annotate({
+  messageUnexpectedKey: "Unexpected mailbox push-unregistered field",
+});
+
+export { MailboxPushUnregisteredV1Schema as MailboxPushUnregisteredV1 };
+
+export type MailboxPushUnregisteredV1 =
+  typeof MailboxPushUnregisteredV1Schema.Type;
+
 export const MailboxErrorV1Schema = Schema.Struct({
   reason: Schema.Literals(["invalid", "quota", "unauthorized", "unavailable"]),
   type: Schema.Literal("error"),
@@ -232,6 +315,8 @@ export const MailboxResponseV1Schema = Schema.Union([
   MailboxDepositedV1Schema,
   MailboxMessagesV1Schema,
   MailboxAckedV1Schema,
+  MailboxPushRegisteredV1Schema,
+  MailboxPushUnregisteredV1Schema,
   MailboxErrorV1Schema,
 ]);
 

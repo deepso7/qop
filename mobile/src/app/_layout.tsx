@@ -13,6 +13,7 @@ import { Uniwind } from "uniwind";
 import { BlurTargetProvider } from "@/components/ui/blur-target";
 import { useTheme } from "@/constants/theme";
 import { useIdentityStore } from "@/lib/identity-store";
+import { startMailboxPushRegistration } from "@/lib/mailbox-push-registration";
 import { useP2pStore } from "@/lib/p2p-store";
 
 import interMedium from "../../assets/fonts/Inter-Medium.ttf";
@@ -65,19 +66,31 @@ const AppStack = () => {
     }
   }, [fontsSettled, status]);
 
-  // Start once identity is ready; stop when it leaves ready.
+  // Start once identity is ready; stop when it leaves ready, except during
+  // resetting where identity-store unregisters push before stopping P2P.
   React.useEffect(() => {
     if (status === "ready") {
       p2pRestartAttempts.current = 0;
       void startP2p();
 
       return () => {
-        void stopP2p();
+        if (useIdentityStore.getState().status !== "resetting") {
+          void stopP2p();
+        }
       };
     }
 
-    void stopP2p();
+    if (status !== "resetting") {
+      void stopP2p();
+    }
   }, [startP2p, status, stopP2p]);
+
+  // Keep mailbox push alerts registered while P2P is up.
+  React.useEffect(() => {
+    if (isReady && p2pStatus === "running") {
+      return startMailboxPushRegistration();
+    }
+  }, [isReady, p2pStatus]);
 
   // Retry hard failures a finite number of times. Do not reset this budget on
   // "running": a synchronously-created endpoint can fail again immediately.

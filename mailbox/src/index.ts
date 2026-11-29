@@ -1,6 +1,18 @@
 export { loadOrCreateKey } from "./main.ts";
 
 export {
+  apnsAlertPayload,
+  createPushWake,
+  fcmAlertMessage,
+  makeApns,
+  makeFcm,
+  makeFcmAccessToken,
+  PushProviderError,
+} from "./push.ts";
+
+export type { PushResult, PushSend } from "./push.ts";
+
+export {
   createDeviceAuthorizer,
   createMailboxHandler,
   createPeerRateLimiter,
@@ -13,6 +25,7 @@ export type {
   MailboxHandlerDeps,
   MailboxRegistry,
   MailboxServerConfig,
+  MailboxWakeProviders,
   RunningMailboxServer,
 } from "./server.ts";
 
@@ -29,6 +42,7 @@ export {
 export type {
   DepositedItem,
   DepositRecord,
+  DepositResult,
   MailboxLimits,
   MailboxStore,
 } from "./store.ts";

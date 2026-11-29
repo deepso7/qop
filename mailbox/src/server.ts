@@ -10,6 +10,7 @@ import {
 } from "@qop/protocol";
 import type {
   MailboxError,
+  MailboxPushTarget,
   MailboxRequest,
   MailboxResponse,
   MailboxStream,
@@ -17,6 +18,8 @@ import type {
 import { Effect } from "effect";
 import { bytesToHex } from "viem";
 
+import { PushProviderError } from "./push.ts";
+import type { PushSend } from "./push.ts";
 import type { DepositRecord, MailboxStore } from "./store.ts";
 
 /** Minimal on-chain membership lookup: returns active qid or `null` if inactive. */
@@ -35,11 +38,23 @@ const STREAM_TIMEOUT_MS = 15_000;
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const MAX_RATE_LIMIT_PEERS = 4096;
+const WAKE_COOLDOWN_MS = 60_000;
+const MAX_WAKE_RECIPIENTS = 4096;
+const MAX_PENDING_WAKEUPS = 32;
+const DIAGNOSTIC_INTERVAL_MS = 60_000;
+
+/** Configured push providers (see `push.ts`); unset platforms reject `register-push`. */
+export interface MailboxWakeProviders {
+  readonly apns?: PushSend | undefined;
+  readonly close?: (() => void) | undefined;
+  readonly fcm?: PushSend | undefined;
+}
 
 export interface MailboxHandlerDeps {
   readonly now?: (() => number) | undefined;
   readonly registry: MailboxRegistry;
   readonly store: MailboxStore;
+  readonly wake?: MailboxWakeProviders | undefined;
 }
 
 export type DeviceAuthResult =
@@ -216,10 +231,216 @@ const peerIdToDeviceKey = (peerId: string): string | null => {
   }
 };
 
+type DiagnosticCategory = "apns" | "fcm" | "overloaded";
+
+/**
+ * Coalesced push alerts for recipients with a registered push target: the
+ * first new deposit alerts immediately, further deposits within the next 60s
+ * collapse into one follow-up that is sent only if envelopes are still pending.
+ */
+const createWakeDispatcher = (
+  store: MailboxStore,
+  wake: MailboxWakeProviders | undefined,
+  now: () => number
+) => {
+  const coolingDown = new Map<
+    string,
+    { queued: boolean; readonly timer: NodeJS.Timeout }
+  >();
+
+  const lastDiagnostic = new Map<DiagnosticCategory, number>();
+  let closed = false;
+  let pendingWakeups = 0;
+
+  // Rate-limited to one line per category per minute; never logs tokens or bodies.
+  const diagnose = (category: DiagnosticCategory, diagnostic?: string) => {
+    const nowMs = now();
+    const last = lastDiagnostic.get(category);
+
+    if (last !== undefined && nowMs - last < DIAGNOSTIC_INTERVAL_MS) {
+      return;
+    }
+
+    lastDiagnostic.set(category, nowMs);
+
+    const detail = diagnostic === undefined ? "" : `: ${diagnostic}`;
+
+    process.stderr.write(`qop-mailbox push ${category} failed${detail}\n`);
+  };
+
+  /** Active push target whose platform this mailbox can send to. */
+  const sendableTarget = (deviceKey: string) => {
+    const result = Effect.runSync(
+      store.pushTarget(deviceKey, now()).pipe(Effect.result)
+    );
+
+    const target = result._tag === "Success" ? result.success : undefined;
+
+    return target && wake?.[target.platform] ? target : undefined;
+  };
+
+  const cancel = (deviceKey: string) => {
+    clearTimeout(coolingDown.get(deviceKey)?.timer);
+    coolingDown.delete(deviceKey);
+  };
+
+  const send = async (
+    deviceKey: string,
+    target: MailboxPushTarget,
+    provider: PushSend
+  ) => {
+    pendingWakeups += 1;
+
+    try {
+      if ((await provider(target.token)) === "unregistered" && !closed) {
+        Effect.runSync(store.removePush(deviceKey, target).pipe(Effect.ignore));
+      }
+    } catch (error) {
+      // The deposit stays intact; the device still drains when it next opens.
+      diagnose(
+        target.platform,
+        error instanceof PushProviderError ? error.diagnostic : undefined
+      );
+    } finally {
+      pendingWakeups -= 1;
+    }
+  };
+
+  const dispatch = (deviceKey: string, target: MailboxPushTarget) => {
+    const provider = wake?.[target.platform];
+
+    if (!provider) {
+      return;
+    }
+
+    if (pendingWakeups >= MAX_PENDING_WAKEUPS) {
+      diagnose("overloaded");
+      // Retry once the cooldown ends (if envelopes are still pending).
+      const entry = coolingDown.get(deviceKey);
+
+      if (entry) {
+        entry.queued = true;
+      }
+
+      return;
+    }
+
+    void send(deviceKey, target, provider);
+  };
+
+  const startCooldown = (deviceKey: string, target: MailboxPushTarget) => {
+    if (closed) {
+      return;
+    }
+
+    if (coolingDown.size >= MAX_WAKE_RECIPIENTS) {
+      diagnose("overloaded");
+
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      const entry = coolingDown.get(deviceKey);
+      coolingDown.delete(deviceKey);
+
+      if (!entry?.queued) {
+        return;
+      }
+
+      const pending = Effect.runSync(
+        store.hasPendingEnvelopes(deviceKey, now()).pipe(Effect.result)
+      );
+
+      const latest = sendableTarget(deviceKey);
+
+      if (pending._tag === "Success" && pending.success && latest) {
+        startCooldown(deviceKey, latest);
+      }
+    }, WAKE_COOLDOWN_MS);
+
+    timer.unref();
+    coolingDown.set(deviceKey, { queued: false, timer });
+    dispatch(deviceKey, target);
+  };
+
+  /** Call after a deposit commits with the recipients that got new rows. */
+  const notify = (recipients: ReadonlySet<string>) => {
+    if (closed || (!wake?.apns && !wake?.fcm)) {
+      return;
+    }
+
+    for (const deviceKey of recipients) {
+      const entry = coolingDown.get(deviceKey);
+
+      if (entry) {
+        entry.queued = true;
+        continue;
+      }
+
+      const target = sendableTarget(deviceKey);
+
+      if (target) {
+        startCooldown(deviceKey, target);
+      }
+    }
+  };
+
+  const close = () => {
+    closed = true;
+
+    for (const { timer } of coolingDown.values()) {
+      clearTimeout(timer);
+    }
+
+    coolingDown.clear();
+    wake?.close?.();
+  };
+
+  return { cancel, close, notify };
+};
+
 /** Handle authenticated `/qop/mailbox/1` requests, separating caller auth from body handling. */
 export const createMailboxHandler = (deps: MailboxHandlerDeps) => {
   const now = deps.now ?? Date.now;
   const authorizer = createDeviceAuthorizer(deps.registry, now);
+  const wakes = createWakeDispatcher(deps.store, deps.wake, now);
+
+  const handlePush = (
+    callerDeviceKey: string,
+    request: Extract<
+      MailboxRequest,
+      { readonly type: "register-push" | "unregister-push" }
+    >
+  ): Effect.Effect<MailboxResponse> =>
+    Effect.gen(function* () {
+      if (request.type === "unregister-push") {
+        wakes.cancel(callerDeviceKey);
+
+        const result = yield* deps.store
+          .unregisterPush(callerDeviceKey)
+          .pipe(Effect.result);
+
+        return result._tag === "Failure"
+          ? errorResponse("unavailable")
+          : ({ type: "push-unregistered", v: 1 } satisfies MailboxResponse);
+      }
+
+      if (!deps.wake?.[request.platform]) {
+        return errorResponse("unavailable");
+      }
+
+      const result = yield* deps.store
+        .registerPush(
+          callerDeviceKey,
+          { platform: request.platform, token: request.token },
+          now()
+        )
+        .pipe(Effect.result);
+
+      return result._tag === "Failure"
+        ? errorResponse("unavailable")
+        : ({ type: "push-registered", v: 1 } satisfies MailboxResponse);
+    });
 
   const handleAuthorized = (
     callerDeviceKey: string,
@@ -263,6 +484,13 @@ export const createMailboxHandler = (deps: MailboxHandlerDeps) => {
           type: "acked",
           v: 1,
         } satisfies MailboxResponse;
+      }
+
+      if (
+        request.type === "register-push" ||
+        request.type === "unregister-push"
+      ) {
+        return yield* handlePush(callerDeviceKey, request);
       }
 
       const validated: {
@@ -313,7 +541,9 @@ export const createMailboxHandler = (deps: MailboxHandlerDeps) => {
         (recipientDeviceKey) =>
           authorizer
             .authorize(recipientDeviceKey)
-            .pipe(Effect.map((auth) => [recipientDeviceKey, auth.status] as const)),
+            .pipe(
+              Effect.map((auth) => [recipientDeviceKey, auth.status] as const)
+            ),
         { concurrency: "unbounded" }
       );
 
@@ -354,8 +584,10 @@ export const createMailboxHandler = (deps: MailboxHandlerDeps) => {
         return errorResponse(storeErrorToReason(deposited.failure.operation));
       }
 
+      wakes.notify(deposited.success.insertedRecipients);
+
       return {
-        items: deposited.success,
+        items: deposited.success.items,
         type: "deposited",
         v: 1,
       } satisfies MailboxResponse;
@@ -383,6 +615,8 @@ export const createMailboxHandler = (deps: MailboxHandlerDeps) => {
 
   return {
     authorizeCaller: authorizer.authorize,
+    /** Clear push cooldown timers and close push provider connections. */
+    close: wakes.close,
     handle,
     handleAuthorized,
   };
@@ -396,6 +630,7 @@ export interface MailboxServerConfig {
   readonly relayAddrs?: readonly string[] | undefined;
   readonly store: MailboxStore;
   readonly streamTimeoutMs?: number | undefined;
+  readonly wake?: MailboxWakeProviders | undefined;
 }
 
 export interface RunningMailboxServer {
@@ -417,6 +652,7 @@ export const startMailboxServer = (
   const handler = createMailboxHandler({
     registry: config.registry,
     store: config.store,
+    wake: config.wake,
   });
 
   const rateLimiter = createPeerRateLimiter(
@@ -516,6 +752,7 @@ export const startMailboxServer = (
   return {
     close: () => {
       clearInterval(pruneTimer);
+      handler.close();
       endpoint.close();
     },
     listenAddrs: () => endpoint.listenAddrs(),

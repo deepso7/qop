@@ -4,18 +4,21 @@ import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
 
 import { encodeBase64 } from "@qop/protocol";
-import type { MailboxMessage } from "@qop/protocol";
+import type { MailboxMessage, MailboxPushTarget } from "@qop/protocol";
 import { Data, Effect } from "effect";
 
 const MODE_DIR = 0o700;
 const MODE_FILE = 0o600;
 const DB_FILE = "mailbox.db";
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
 export const DEFAULT_MAILBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_ENVELOPES_PER_RECIPIENT = 256;
 export const DEFAULT_MAX_BYTES_PER_RECIPIENT = 4 * 1024 * 1024;
+
+/** Push registrations expire unless the device re-registers within 90 days. */
+export const PUSH_TARGET_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 /** 1/8th of the per-recipient cap so a pair of accounts cannot starve others. */
 export const DEFAULT_MAX_ENVELOPES_PER_SENDER = 32;
@@ -51,6 +54,11 @@ export interface DepositedItem {
   readonly recipientDeviceKey: string;
 }
 
+export interface DepositResult {
+  readonly insertedRecipients: ReadonlySet<string>;
+  readonly items: readonly DepositedItem[];
+}
+
 export interface MailboxStore {
   readonly ack: (
     recipientDeviceKey: string,
@@ -60,7 +68,7 @@ export interface MailboxStore {
   readonly deposit: (
     records: readonly DepositRecord[],
     nowMs: number
-  ) => Effect.Effect<readonly DepositedItem[], MailboxStoreError>;
+  ) => Effect.Effect<DepositResult, MailboxStoreError>;
   readonly fetch: (
     recipientDeviceKey: string,
     limit: number,
@@ -70,10 +78,45 @@ export interface MailboxStore {
     { readonly hasMore: boolean; readonly items: readonly MailboxMessage[] },
     MailboxStoreError
   >;
+  readonly hasPendingEnvelopes: (
+    recipientDeviceKey: string,
+    nowMs: number
+  ) => Effect.Effect<boolean, MailboxStoreError>;
   readonly pruneExpired: (
     nowMs: number
   ) => Effect.Effect<number, MailboxStoreError>;
+  readonly pushTarget: (
+    deviceKey: string,
+    nowMs: number
+  ) => Effect.Effect<MailboxPushTarget | undefined, MailboxStoreError>;
+  readonly registerPush: (
+    deviceKey: string,
+    target: MailboxPushTarget,
+    nowMs: number
+  ) => Effect.Effect<void, MailboxStoreError>;
+  /** Delete `deviceKey`'s target only if it still matches `target` (stale provider errors are no-ops). */
+  readonly removePush: (
+    deviceKey: string,
+    target: MailboxPushTarget
+  ) => Effect.Effect<void, MailboxStoreError>;
+  readonly unregisterPush: (
+    deviceKey: string
+  ) => Effect.Effect<void, MailboxStoreError>;
 }
+
+// APNs tokens are case-insensitive hex; FCM tokens are opaque and case-sensitive.
+const normalizePushToken = ({ platform, token }: MailboxPushTarget) =>
+  platform === "apns" ? token.toLowerCase() : token;
+
+const asPushPlatform = (
+  value: SQLOutputValue
+): MailboxPushTarget["platform"] => {
+  if (value === "apns" || value === "fcm") {
+    return value;
+  }
+
+  throw new Error("Expected push platform");
+};
 
 const asUint8Array = (value: SQLOutputValue): Uint8Array => {
   if (value instanceof Uint8Array) {
@@ -100,6 +143,18 @@ const asString = (value: SQLOutputValue): string => {
 
   return String(value);
 };
+
+const write = <A>(run: () => A) =>
+  Effect.try({
+    catch: () => new MailboxStoreError({ operation: "write" }),
+    try: run,
+  });
+
+const read = <A>(run: () => A) =>
+  Effect.try({
+    catch: () => new MailboxStoreError({ operation: "read" }),
+    try: run,
+  });
 
 const textEncoder = new TextEncoder();
 
@@ -146,7 +201,7 @@ export const openMailboxStore = (
 
         const version = Number(versionRow?.user_version ?? 0);
 
-        if (version < SCHEMA_VERSION) {
+        if (version < 1) {
           db.exec(`
             CREATE TABLE IF NOT EXISTS envelopes (
               seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,6 +220,18 @@ export const openMailboxStore = (
               ON envelopes (expires_at);
             CREATE INDEX IF NOT EXISTS envelopes_sender_recipient_idx
               ON envelopes (sender_qid, recipient_device_key);
+            PRAGMA user_version = 1;
+          `);
+        }
+
+        if (version < 2) {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS push_targets (
+              device_key TEXT PRIMARY KEY,
+              platform TEXT NOT NULL CHECK (platform IN ('apns', 'fcm')),
+              token TEXT NOT NULL,
+              expires_at INTEGER NOT NULL
+            ) STRICT;
             PRAGMA user_version = ${SCHEMA_VERSION};
           `);
         }
@@ -183,8 +250,18 @@ export const openMailboxStore = (
           deleteExpired: db.prepare(
             `DELETE FROM envelopes WHERE expires_at <= ?`
           ),
+          deleteExpiredPush: db.prepare(
+            `DELETE FROM push_targets WHERE expires_at <= ?`
+          ),
+          deleteMatchingPush: db.prepare(
+            `DELETE FROM push_targets
+             WHERE device_key = ? AND platform = ? AND token = ?`
+          ),
           deleteOne: db.prepare(
             `DELETE FROM envelopes WHERE recipient_device_key = ? AND seq = ?`
+          ),
+          deletePush: db.prepare(
+            `DELETE FROM push_targets WHERE device_key = ?`
           ),
           insertEnvelope: db.prepare(
             `INSERT INTO envelopes (
@@ -194,6 +271,10 @@ export const openMailboxStore = (
           ),
           pruneRecipientExpired: db.prepare(
             `DELETE FROM envelopes WHERE recipient_device_key = ? AND expires_at <= ?`
+          ),
+          selectAnyPending: db.prepare(
+            `SELECT 1 FROM envelopes
+             WHERE recipient_device_key = ? AND expires_at > ? LIMIT 1`
           ),
           selectExisting: db.prepare(
             `SELECT 1 FROM envelopes
@@ -205,6 +286,18 @@ export const openMailboxStore = (
              WHERE recipient_device_key = ? AND expires_at > ?
              ORDER BY seq ASC
              LIMIT ?`
+          ),
+          selectPush: db.prepare(
+            `SELECT platform, token FROM push_targets
+             WHERE device_key = ? AND expires_at > ?`
+          ),
+          upsertPush: db.prepare(
+            `INSERT INTO push_targets (device_key, platform, token, expires_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (device_key) DO UPDATE SET
+               platform = excluded.platform,
+               token = excluded.token,
+               expires_at = excluded.expires_at`
           ),
         };
       };
@@ -222,11 +315,17 @@ export const openMailboxStore = (
         countRecipient,
         countSenderForRecipient,
         deleteExpired,
+        deleteExpiredPush,
+        deleteMatchingPush,
         deleteOne,
+        deletePush,
         insertEnvelope,
         pruneRecipientExpired,
+        selectAnyPending,
         selectExisting,
         selectPending,
+        selectPush,
+        upsertPush,
       } = statements;
 
       const deposit = (records: readonly DepositRecord[], nowMs: number) =>
@@ -238,6 +337,7 @@ export const openMailboxStore = (
           try: () => {
             const expiresAt = nowMs + resolvedLimits.ttlMs;
             const accepted: DepositedItem[] = [];
+            const insertedRecipients = new Set<string>();
 
             db.exec("BEGIN IMMEDIATE");
 
@@ -309,6 +409,8 @@ export const openMailboxStore = (
                   expiresAt
                 );
 
+                insertedRecipients.add(record.recipientDeviceKey);
+
                 accepted.push({
                   id: record.id,
                   recipientDeviceKey: record.recipientDeviceKey,
@@ -321,7 +423,10 @@ export const openMailboxStore = (
 
               db.exec("COMMIT");
 
-              return accepted;
+              return {
+                insertedRecipients,
+                items: accepted,
+              } satisfies DepositResult;
             } catch (error) {
               db.exec("ROLLBACK");
               throw error;
@@ -411,10 +516,57 @@ export const openMailboxStore = (
         });
 
       const pruneExpired = (nowMs: number) =>
-        Effect.try({
-          catch: () => new MailboxStoreError({ operation: "write" }),
-          try: () => Number(deleteExpired.run(nowMs).changes),
+        write(() => {
+          const envelopes = Number(deleteExpired.run(nowMs).changes);
+          deleteExpiredPush.run(nowMs);
+
+          return envelopes;
         });
+
+      const registerPush = (
+        deviceKey: string,
+        target: MailboxPushTarget,
+        nowMs: number
+      ) =>
+        write(() => {
+          upsertPush.run(
+            deviceKey,
+            target.platform,
+            normalizePushToken(target),
+            nowMs + PUSH_TARGET_TTL_MS
+          );
+        });
+
+      const unregisterPush = (deviceKey: string) =>
+        write(() => {
+          deletePush.run(deviceKey);
+        });
+
+      const removePush = (deviceKey: string, target: MailboxPushTarget) =>
+        write(() => {
+          deleteMatchingPush.run(
+            deviceKey,
+            target.platform,
+            normalizePushToken(target)
+          );
+        });
+
+      const pushTarget = (deviceKey: string, nowMs: number) =>
+        read((): MailboxPushTarget | undefined => {
+          const row = selectPush.get(deviceKey, nowMs);
+
+          return row
+            ? {
+                platform: asPushPlatform(row.platform ?? null),
+                token: asString(row.token ?? null),
+              }
+            : undefined;
+        });
+
+      const hasPendingEnvelopes = (recipientDeviceKey: string, nowMs: number) =>
+        read(
+          () => selectAnyPending.get(recipientDeviceKey, nowMs) !== undefined
+        );
 
       return {
         ack,
@@ -423,7 +575,12 @@ export const openMailboxStore = (
         },
         deposit,
         fetch,
+        hasPendingEnvelopes,
         pruneExpired,
+        pushTarget,
+        registerPush,
+        removePush,
+        unregisterPush,
       } satisfies MailboxStore;
     },
   });
