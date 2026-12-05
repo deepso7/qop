@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "node build.ts",
-    "admission:create": "node --env-file=.env src/create-admission-code.ts",
+    "admission:create": "node --env-file-if-exists=.env src/create-admission-code.ts",
     "db:push": "drizzle-kit push",
-    "dev": "node --watch --env-file=.env src/main.ts",
+    "dev": "node --watch --env-file-if-exists=.env src/main.ts",
     "start": "node --enable-source-maps --env-file-if-exists=.env dist/main.mjs",
     "test": "vitest run",
     "typecheck": "tsc --project tsconfig.json --noEmit"
