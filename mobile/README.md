@@ -15,7 +15,7 @@ Use Node.js 22.19 or later in the 22.x line, or Node.js 24 or newer. The SQLite 
 App config lives in Infisical under the `/mobile` folder (project in the root `.infisical.yaml`). Run `infisical login` once, then:
 
 - **Dev:** `pnpm with-env mobile -- pnpm --filter mobile dev` injects the `dev` secrets.
-- **Release:** `scripts/release.sh <preview|production>` (`pnpm release:preview`, `pnpm release:production`) re-runs itself under Infisical with the matching env (`preview`, `prod`). `GOOGLE_SERVICES_JSON_B64` is decoded to a temporary `GOOGLE_SERVICES_JSON` file. Set `QOP_SKIP_INFISICAL=1` to build with your local env instead.
+- **Release:** `mobile/scripts/release.sh <preview|production>` (`pnpm --filter mobile release:preview`, `pnpm --filter mobile release:production`) re-runs itself under Infisical with the matching env (`preview`, `prod`). `GOOGLE_SERVICES_JSON_B64` is decoded to a temporary `GOOGLE_SERVICES_JSON` file. Set `QOP_SKIP_INFISICAL=1` to build with your local env instead.
 - **EAS-hosted builds:** `pnpm --filter mobile env:sync <dev|preview|prod> [--dry-run]` copies `/mobile` into the matching EAS environment. `EXPO_PUBLIC_*` and `QOP_APNS_ENVIRONMENT` are plaintext, `GOOGLE_SERVICES_JSON_B64` becomes a secret `GOOGLE_SERVICES_JSON` file, and everything else is sensitive. Output lists names only, never values.
 
 ## Get started

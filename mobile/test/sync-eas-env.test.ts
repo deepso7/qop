@@ -73,6 +73,9 @@ describe("decodeGoogleServicesJson", () => {
     expect(() => decodeGoogleServicesJson(toBase64("{}"))).toThrow(
       /non-empty JSON object/u
     );
+    expect(() => decodeGoogleServicesJson(toBase64("[1]"))).toThrow(
+      /non-empty JSON object/u
+    );
   });
 });
 
@@ -123,6 +126,12 @@ describe("buildEasSyncPlan", () => {
     ).toThrow(/does not decode to JSON/u);
   });
 
+  it("rejects empty plaintext values before syncing anything", () => {
+    expect(() =>
+      buildEasSyncPlan([{ key: "EXPO_PUBLIC_QOP_MAILBOX_PUSH", value: "" }])
+    ).toThrow(/EXPO_PUBLIC_QOP_MAILBOX_PUSH is empty/u);
+  });
+
   it("rejects both GOOGLE_SERVICES_JSON forms at once", () => {
     expect(() =>
       buildEasSyncPlan([
@@ -169,8 +178,14 @@ describe("parseEasVariablesResponse, shared-env and visibility conflicts", () =>
           byId: {
             environmentVariables: [
               {
-                environments: ["preview", "production"],
+                environments: ["PREVIEW", "PRODUCTION"],
                 name: "EXPO_PUBLIC_API_URL",
+                scope: "PROJECT",
+                visibility: "PUBLIC",
+              },
+              {
+                environments: ["PREVIEW"],
+                name: "EXPO_PUBLIC_RPC_URL",
                 scope: "PROJECT",
                 visibility: "PUBLIC",
               },
@@ -194,12 +209,13 @@ describe("parseEasVariablesResponse, shared-env and visibility conflicts", () =>
 
     const plan = buildEasSyncPlan([
       { key: "EXPO_PUBLIC_API_URL", value: "https://api" },
+      { key: "EXPO_PUBLIC_RPC_URL", value: "https://rpc" },
       { key: "SENTRY_AUTH_TOKEN", value: "secret" },
     ]);
 
     expect(findSharedEnvironmentConflicts("preview", plan, existing)).toEqual([
       {
-        environments: ["preview", "production"],
+        environments: ["PREVIEW", "PRODUCTION"],
         name: "EXPO_PUBLIC_API_URL",
         scope: "PROJECT",
         visibility: "PUBLIC",

@@ -50,7 +50,7 @@ if [[ -n "${GOOGLE_SERVICES_JSON_B64:-}" && -z "${GOOGLE_SERVICES_JSON+set}" ]];
   GOOGLE_SERVICES_JSON_B64="$GOOGLE_SERVICES_JSON_B64" node -e '
     const json = Buffer.from(process.env.GOOGLE_SERVICES_JSON_B64, "base64").toString("utf8");
     const parsed = JSON.parse(json);
-    if (typeof parsed !== "object" || parsed === null || Object.keys(parsed).length === 0) {
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
       throw new Error("empty");
     }
     require("node:fs").writeFileSync(process.argv[1], json);

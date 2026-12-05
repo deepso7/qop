@@ -99,6 +99,7 @@ export const decodeGoogleServicesJson = (base64: string): string => {
   if (
     typeof parsed !== "object" ||
     parsed === null ||
+    Array.isArray(parsed) ||
     Object.keys(parsed).length === 0
   ) {
     throw new Error(
@@ -150,11 +151,19 @@ export const buildEasSyncPlan = (
       };
     }
 
+    const visibility = isPlaintext(key) ? "plaintext" : "sensitive";
+
+    if (visibility === "plaintext" && value === "") {
+      throw new Error(
+        `${key} is empty; eas env:set --non-interactive rejects empty values. Remove it or set a non-empty value.`
+      );
+    }
+
     return {
       name: key,
       type: "string",
       value,
-      visibility: isPlaintext(key) ? "plaintext" : "sensitive",
+      visibility,
     };
   });
 };
@@ -291,7 +300,7 @@ export const findSharedEnvironmentConflicts = (
     (variable) =>
       variable.scope === "PROJECT" &&
       plannedNames.has(variable.name) &&
-      variable.environments.some((env) => env !== easEnvironment)
+      variable.environments.some((env) => env.toLowerCase() !== easEnvironment)
   );
 };
 
