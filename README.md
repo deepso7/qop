@@ -89,6 +89,24 @@ pnpm --filter mobile android
 
 Both commands build a native development client and connect it to Metro. See `mobile/README.md` for the manual verification checklist that exercises the native transport.
 
+## Environment and secrets
+
+Contributors and self-hosters can configure each package with its `.env.example` copied to `.env`, as shown below.
+
+Maintainers with access to the QOP [Infisical](https://infisical.com) project (linked in `.infisical.yaml`, environments `dev`, `preview`, `prod`, folders `/api`, `/mobile`, `/cli`, `/mailbox`, `/desktop`, `/contracts`) can inject secrets directly without local `.env` files:
+
+```sh
+brew install infisical/get-cli/infisical
+infisical login
+
+pnpm with-env api -- pnpm --filter @qop/api dev
+pnpm with-env mobile -- pnpm --filter mobile dev
+pnpm with-env desktop -- ./desktop/scripts/hot.sh
+pnpm with-env mobile --env preview -- pnpm --filter mobile preview
+```
+
+For mobile publishing, `pnpm --filter mobile release:preview` (and `release:production`) wraps itself with Infisical automatically (pass `QOP_SKIP_INFISICAL=1` to use local env vars instead). Sync Infisical `/mobile` variables to EAS for cloud builds with `pnpm --filter mobile env:sync <dev|preview|prod> [--dry-run]`.
+
 ## Checks
 
 ```sh

@@ -2,7 +2,14 @@ import { loadEnvFile } from "node:process";
 
 import { defineConfig } from "drizzle-kit";
 
-loadEnvFile();
+// Loads api/.env when present; it never overrides variables already set (e.g. by Infisical).
+try {
+  loadEnvFile();
+} catch (error) {
+  if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+    throw error;
+  }
+}
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 
