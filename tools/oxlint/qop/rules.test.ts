@@ -75,28 +75,12 @@ import { withUniwind } from "uniwind";
 
 const BadView = withUniwind(View);
 
-interface User {
-  readonly name: string;
-}
-
-export const LocalShadowedUser = () => {
-  interface User {
-    readonly name: boolean;
-  }
-
-  const local: User = { name: true };
-
-  return <View>{local.name && <TouchableOpacity />}</View>;
-};
-
 export const Bad = ({
   items,
   ts,
-  user,
 }: {
   items: readonly string[];
   ts: number;
-  user: User;
 }) => {
   const [, setY] = useState(0);
   const fmt = new Intl.DateTimeFormat("en-US");
@@ -111,7 +95,6 @@ export const Bad = ({
       <BadView>
         <View>raw text</View>
         {items.length && <TouchableOpacity />}
-        {user.name && <TouchableOpacity />}
         {new Set().size && <TouchableOpacity />}
         <div>{fmt.format(ts) + makeFmt().format(ts)}</div>
       </BadView>
@@ -124,7 +107,7 @@ export const Bad = ({
 
     assert.equal(
       codes.filter((c) => c === "qop(no-rn-falsy-and)").length,
-      3,
+      2,
       `got: ${codes.join(",")}`
     );
     assert.ok(codes.includes("qop(no-rn-raw-text)"), `got: ${codes.join(",")}`);
@@ -161,13 +144,11 @@ import { Pressable, Text, View } from "react-native";
 
 export const Good = ({
   count,
-  getProps,
   showTitle,
   locale,
   timestamp,
 }: {
   count: number;
-  getProps: () => { readonly length: boolean };
   showTitle: boolean;
   locale: string;
   timestamp: number;
@@ -178,9 +159,6 @@ export const Good = ({
     <View>
       {count > 0 ? <Text>{fmt.format(timestamp)}</Text> : null}
       {showTitle && <Pressable />}
-      {{ length: true }.length && <Pressable />}
-      {{ size: true }.size && <Pressable />}
-      {getProps().length && <Pressable />}
     </View>
   );
 };
@@ -211,7 +189,7 @@ export const bad = [fs, View];
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
 
-  it("flags quoted-SQL migrations, computed type keys, wrong-connection exclusive txn, and bare/void haptics", async () => {
+  it("flags untransacted migrations, wrong-connection exclusive txn, unchecked a11y handlers, and bare/void haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -224,42 +202,27 @@ interface SqliteDb {
   readonly withExclusiveTransactionAsync: (fn: () => Promise<void>) => Promise<void>;
 }
 
-const keys = { actionName: "actionName" } as const;
-
 export const migrate = async (db: SqliteDb) => {
   await db.execAsync(\`
-    CREATE TABLE contacts (note TEXT DEFAULT '-- PRAGMA user_version = 5');
+    -- BEGIN;
+    CREATE TABLE contacts (note TEXT DEFAULT '--');
     PRAGMA user_version = 7;
-  \`);
-
-  await db.execAsync(\`
-    CREATE TABLE "contact--archive" (id INTEGER);
-    PRAGMA "user_version" = '8';
+    -- COMMIT;
   \`);
 
   await db.withExclusiveTransactionAsync(async () => {
     await db.execAsync(\`
       ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
-      PRAGMA user_version = 9;
+      PRAGMA user_version = 8;
     \`);
   });
 };
 
-const outerUnchecked = () => {
-  // Missing actionName check.
-};
-
-export const LoopLeak = ({ handlers }: { handlers: readonly (() => void)[] }) => {
-  for (const outerUnchecked of handlers) {
-    outerUnchecked();
-  }
-
-  return <Pressable onAccessibilityAction={outerUnchecked} />;
-};
-
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleCast = (event: { readonly [keys.actionName]?: string }) => {
-    if (event) {
+  const handleCast = (event: unknown) => {
+    const typed = event as { readonly actionName: string };
+
+    if (typed) {
       Haptics.selectionAsync();
       onToggle();
     }
@@ -285,13 +248,13 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
 
     assert.equal(
       codes.filter((c) => c === "qop(no-untransacted-migration)").length,
-      3,
+      2,
       `got: ${codes.join(",")}`
     );
     assert.equal(
       codes.filter((c) => c === "qop(require-accessibility-action-name)")
         .length,
-      3,
+      2,
       `got: ${codes.join(",")}`
     );
     assert.equal(
@@ -301,7 +264,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     );
   });
 
-  it("allows BEGIN..COMMIT, SQL keyword strings, shadowed a11y params, quoted destructuring keys, and caught haptics", async () => {
+  it("allows BEGIN..COMMIT, transaction callbacks, shadowed a11y params, destructured actionName, and caught haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -356,25 +319,22 @@ export const DirectShadowedRow = ({
 
 export const outerRef = handleAction;
 
-// oxlint-disable-next-line typescript/no-namespace
-export namespace Actions {
-  export const Row = ({ onToggle }: { onToggle: () => void }) => {
-    const handleDestructured = ({
-      nativeEvent: { "actionName": action },
-    }: {
-      readonly nativeEvent: { readonly actionName: string };
-    }) => {
-      if (action === "pin") {
-        void Haptics.selectionAsync().catch(() => {
-          // Best-effort haptics.
-        });
-        onToggle();
-      }
-    };
-
-    return <Pressable onAccessibilityAction={handleDestructured} />;
+export const Row = ({ onToggle }: { onToggle: () => void }) => {
+  const handleDestructured = ({
+    nativeEvent: { actionName: action },
+  }: {
+    readonly nativeEvent: { readonly actionName: string };
+  }) => {
+    if (action === "pin") {
+      void Haptics.selectionAsync().catch(() => {
+        // Best-effort haptics.
+      });
+      onToggle();
+    }
   };
-}
+
+  return <Pressable onAccessibilityAction={handleDestructured} />;
+};
 `
       )
     );

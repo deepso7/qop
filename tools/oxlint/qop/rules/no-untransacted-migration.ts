@@ -1,11 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const USER_VERSION_RE =
-  /\bPRAGMA\s+user_version\s*=\s*['"]?(?<ver>\d+)['"]?\b/giu;
-
-const USER_VERSION_STMT_RE =
-  /\bPRAGMA\s+user_version\s*=\s*['"]?(?<ver>\d+)['"]?\b/iu;
+const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
 
@@ -14,76 +10,8 @@ const BEGIN_RE =
 
 const COMMIT_RE = /^\s*COMMIT(?:\s+TRANSACTION)?\s*$/iu;
 
-const scanDoubledQuote = (
-  sql: string,
-  start: number,
-  quote: string
-): number => {
-  let i = start + 1;
-
-  while (i < sql.length) {
-    if (sql[i] === quote) {
-      if (sql[i + 1] === quote) {
-        i += 2;
-        continue;
-      }
-
-      return i + 1;
-    }
-
-    i += 1;
-  }
-
-  return sql.length;
-};
-
-const scanBracketIdentifier = (sql: string, start: number): number => {
-  let i = start + 1;
-
-  while (i < sql.length) {
-    if (sql[i] === "]") {
-      return i + 1;
-    }
-
-    i += 1;
-  }
-
-  return sql.length;
-};
-
-const scanLineComment = (sql: string, start: number): number => {
-  let i = start + 2;
-
-  while (i < sql.length && sql[i] !== "\n") {
-    i += 1;
-  }
-
-  return i;
-};
-
-const scanBlockComment = (sql: string, start: number): number => {
-  let i = start + 2;
-
-  while (i + 1 < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
-    i += 1;
-  }
-
-  return i + 2;
-};
-
-const PURE_DIGITS_RE = /^\d+$/u;
-
-const unquoteDoubled = (raw: string, quote: string): string =>
-  raw.slice(1, -1).replaceAll(quote + quote, quote);
-
-/**
- * Strip SQLite comments and neutralize single-quoted string literals and
- * quoted identifiers (`"..."`, `` `...` ``, `[...]`) while preserving safe
- * pragma tokens (`user_version` identifiers and pure-digit values) so
- * `PRAGMA "user_version" = '7'` is detected without letting arbitrary strings
- * or identifiers spoof keywords or comments.
- */
-const sanitizeSql = (sql: string): string => {
+/** Strip `--` and block comments while replacing single-quoted string literals with `''`. */
+const stripSqlCommentsAndStrings = (sql: string): string => {
   let out = "";
   let i = 0;
 
@@ -92,48 +20,42 @@ const sanitizeSql = (sql: string): string => {
     const next = sql[i + 1];
 
     if (ch === "'") {
-      const end = scanDoubledQuote(sql, i, "'");
-      const content = unquoteDoubled(sql.slice(i, end), "'");
+      i += 1;
 
-      out += PURE_DIGITS_RE.test(content) ? `'${content}'` : "''";
-      i = end;
-      continue;
-    }
-
-    if (ch === '"' || ch === "`") {
-      const end = scanDoubledQuote(sql, i, ch);
-      const content = unquoteDoubled(sql.slice(i, end), ch);
-
-      if (content.toLowerCase() === "user_version") {
-        out += " user_version ";
-      } else if (PURE_DIGITS_RE.test(content)) {
-        out += ` "${content}" `;
-      } else {
-        out += ' "_" ';
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+        } else if (sql[i] === "'") {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
       }
 
-      i = end;
-      continue;
-    }
-
-    if (ch === "[") {
-      const end = scanBracketIdentifier(sql, i);
-      const content = sql.slice(i + 1, end - 1);
-
-      out +=
-        content.toLowerCase() === "user_version" ? " user_version " : ' "_" ';
-      i = end;
+      out += "''";
       continue;
     }
 
     if (ch === "-" && next === "-") {
-      i = scanLineComment(sql, i);
+      i += 2;
+
+      while (i < sql.length && sql[i] !== "\n") {
+        i += 1;
+      }
+
       out += " ";
       continue;
     }
 
     if (ch === "/" && next === "*") {
-      i = scanBlockComment(sql, i);
+      i += 2;
+
+      while (i + 1 < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        i += 1;
+      }
+
+      i += 2;
       out += " ";
       continue;
     }
@@ -161,26 +83,6 @@ const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   }
 
   return null;
-};
-
-const findMaxMigrationVersion = (cleanSql: string): number | null => {
-  let maxVersion: number | null = null;
-
-  for (const match of cleanSql.matchAll(USER_VERSION_RE)) {
-    const verStr = match.groups?.ver;
-
-    if (!verStr) {
-      continue;
-    }
-
-    const version = Math.trunc(Number(verStr));
-
-    if (maxVersion === null || version > maxVersion) {
-      maxVersion = version;
-    }
-  }
-
-  return maxVersion;
 };
 
 const isDdlAndVersionInsideSameTransaction = (cleanSql: string): boolean => {
@@ -222,7 +124,7 @@ const isDdlAndVersionInsideSameTransaction = (cleanSql: string): boolean => {
     }
 
     const isDdl = DDL_RE.test(stmt);
-    const isVersion = USER_VERSION_STMT_RE.test(stmt);
+    const isVersion = USER_VERSION_RE.test(stmt);
 
     if (inTxn) {
       if (isDdl) {
@@ -267,16 +169,13 @@ const getDirectTxnCallbackHandle = (
   }
 
   const method = parent.callee.property.name;
+  const [param] = fnNode.params;
 
   if (method === "withExclusiveTransactionAsync") {
-    const [param] = fnNode.params;
-
     return param?.type === "Identifier" ? param.name : null;
   }
 
   if (method === "withTransactionAsync") {
-    const [param] = fnNode.params;
-
     if (param?.type === "Identifier") {
       return param.name;
     }
@@ -358,10 +257,16 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
-        const cleanSql = sanitizeSql(sql);
-        const version = findMaxMigrationVersion(cleanSql);
+        const cleanSql = stripSqlCommentsAndStrings(sql);
+        const versionStr = USER_VERSION_RE.exec(cleanSql)?.groups?.ver;
 
-        if (version === null || version < 6 || !DDL_RE.test(cleanSql)) {
+        if (!versionStr) {
+          return;
+        }
+
+        const version = Math.trunc(Number(versionStr));
+
+        if (version < 6 || !DDL_RE.test(cleanSql)) {
           return;
         }
 
@@ -370,7 +275,7 @@ export const noUntransactedMigrationRule = defineRule({
         }
 
         context.report({
-          data: { version: String(version) },
+          data: { version: versionStr },
           messageId: "untransacted",
           node: arg ?? node,
         });

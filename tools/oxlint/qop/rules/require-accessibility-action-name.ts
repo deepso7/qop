@@ -9,22 +9,11 @@ type FnNode =
 type LocalBinding = FnNode | "shadowed";
 
 interface ScopeFrame {
-  readonly isFunctionScope: boolean;
   readonly locals: Map<string, LocalBinding>;
   readonly refs: { readonly name: string; readonly node: ESTree.Node }[];
 }
 
-const RUNTIME_TS_NODE_TYPES = new Set([
-  "TSEnumBody",
-  "TSEnumDeclaration",
-  "TSEnumMember",
-  "TSExportAssignment",
-  "TSModuleBlock",
-  "TSNonNullExpression",
-  "TSParameterProperty",
-]);
-
-const isInsideTypeNode = (node: ESTree.Node): boolean => {
+const isInsideTypeAnnotation = (node: ESTree.Node): boolean => {
   let child: ESTree.Node = node;
   let cur = node.parent;
 
@@ -37,17 +26,11 @@ const isInsideTypeNode = (node: ESTree.Node): boolean => {
       if (cur.typeAnnotation === child) {
         return true;
       }
-    } else if (cur.type === "TSInstantiationExpression") {
-      if (cur.typeArguments === child) {
-        return true;
-      }
-    } else if (cur.type === "TSModuleDeclaration") {
-      if (cur.declare) {
-        return true;
-      }
     } else if (
-      cur.type.startsWith("TS") &&
-      !RUNTIME_TS_NODE_TYPES.has(cur.type)
+      cur.type === "TSTypeAnnotation" ||
+      cur.type === "TSTypeAliasDeclaration" ||
+      cur.type === "TSInterfaceDeclaration" ||
+      cur.type === "TSTypeLiteral"
     ) {
       return true;
     }
@@ -59,7 +42,7 @@ const isInsideTypeNode = (node: ESTree.Node): boolean => {
   return false;
 };
 
-const collectPatternNames = (
+const collectParamNames = (
   pattern: ESTree.Node | null | undefined,
   names: string[]
 ): void => {
@@ -74,21 +57,7 @@ const collectPatternNames = (
   }
 
   if (pattern.type === "AssignmentPattern") {
-    collectPatternNames(pattern.left, names);
-
-    return;
-  }
-
-  if (pattern.type === "RestElement") {
-    collectPatternNames(pattern.argument, names);
-
-    return;
-  }
-
-  if (pattern.type === "ArrayPattern") {
-    for (const elem of pattern.elements) {
-      collectPatternNames(elem, names);
-    }
+    collectParamNames(pattern.left, names);
 
     return;
   }
@@ -96,36 +65,10 @@ const collectPatternNames = (
   if (pattern.type === "ObjectPattern") {
     for (const prop of pattern.properties) {
       if (prop.type === "Property") {
-        collectPatternNames(prop.value, names);
-      } else {
-        collectPatternNames(prop.argument, names);
+        collectParamNames(prop.value, names);
       }
     }
   }
-};
-
-const isActionNamePropKey = (prop: ESTree.Property): boolean => {
-  if (!prop.computed && prop.key.type === "Identifier") {
-    return prop.key.name === "actionName";
-  }
-
-  if (prop.key.type === "Literal") {
-    return prop.key.value === "actionName";
-  }
-
-  return false;
-};
-
-const isActionNameMember = (node: ESTree.MemberExpression): boolean => {
-  if (!node.computed && node.property.type === "Identifier") {
-    return node.property.name === "actionName";
-  }
-
-  if (node.computed && node.property.type === "Literal") {
-    return node.property.value === "actionName";
-  }
-
-  return false;
 };
 
 const unwrapCallback = (init: ESTree.Expression | null): FnNode | null => {
@@ -179,10 +122,7 @@ export const requireAccessibilityActionNameRule = defineRule({
   create(context) {
     const fnStack: FnNode[] = [];
     const fnChecksActionName = new WeakSet<FnNode>();
-
-    const scopeStack: ScopeFrame[] = [
-      { isFunctionScope: true, locals: new Map(), refs: [] },
-    ];
+    const scopeStack: ScopeFrame[] = [{ locals: new Map(), refs: [] }];
 
     const markEnclosingFunctions = () => {
       for (const fn of fnStack) {
@@ -190,48 +130,8 @@ export const requireAccessibilityActionNameRule = defineRule({
       }
     };
 
-    const pushScope = (isFunctionScope: boolean) => {
-      scopeStack.push({ isFunctionScope, locals: new Map(), refs: [] });
-    };
-
-    const pushBlockScope = () => {
-      pushScope(false);
-    };
-
-    const findTargetScope = (
-      hoistToFunction: boolean
-    ): ScopeFrame | undefined => {
-      if (!hoistToFunction) {
-        return scopeStack.at(-1);
-      }
-
-      for (let i = scopeStack.length - 1; i >= 0; i -= 1) {
-        if (scopeStack[i]?.isFunctionScope) {
-          return scopeStack[i];
-        }
-      }
-
-      return scopeStack[0];
-    };
-
-    const recordLocal = (
-      name: string,
-      binding: LocalBinding,
-      hoistToFunction = false
-    ) => {
-      findTargetScope(hoistToFunction)?.locals.set(name, binding);
-    };
-
-    const recordPatternShadowed = (
-      pattern: ESTree.Node | null | undefined,
-      hoistToFunction = false
-    ) => {
-      const names: string[] = [];
-      collectPatternNames(pattern, names);
-
-      for (const name of names) {
-        recordLocal(name, "shadowed", hoistToFunction);
-      }
+    const pushScope = () => {
+      scopeStack.push({ locals: new Map(), refs: [] });
     };
 
     const popScope = () => {
@@ -263,16 +163,22 @@ export const requireAccessibilityActionNameRule = defineRule({
       }
     };
 
+    const recordLocal = (name: string, binding: LocalBinding) => {
+      scopeStack.at(-1)?.locals.set(name, binding);
+    };
+
     const enterFn = (node: FnNode) => {
       fnStack.push(node);
-      pushScope(true);
+      pushScope();
 
-      if (node.type === "FunctionExpression" && node.id?.name) {
-        recordLocal(node.id.name, node);
-      }
+      const names: string[] = [];
 
       for (const param of node.params) {
-        recordPatternShadowed(param);
+        collectParamNames(param, names);
+      }
+
+      for (const name of names) {
+        recordLocal(name, "shadowed");
       }
     };
 
@@ -284,24 +190,8 @@ export const requireAccessibilityActionNameRule = defineRule({
     return {
       ArrowFunctionExpression: enterFn,
       "ArrowFunctionExpression:exit": exitFn,
-      BlockStatement: pushBlockScope,
+      BlockStatement: pushScope,
       "BlockStatement:exit": popScope,
-      CatchClause(node) {
-        pushBlockScope();
-        recordPatternShadowed(node.param);
-      },
-      "CatchClause:exit": popScope,
-      ClassDeclaration(node) {
-        if (node.id?.name) {
-          recordLocal(node.id.name, "shadowed");
-        }
-      },
-      ForInStatement: pushBlockScope,
-      "ForInStatement:exit": popScope,
-      ForOfStatement: pushBlockScope,
-      "ForOfStatement:exit": popScope,
-      ForStatement: pushBlockScope,
-      "ForStatement:exit": popScope,
       FunctionDeclaration(node) {
         if (node.id?.name) {
           recordLocal(node.id.name, node);
@@ -312,58 +202,37 @@ export const requireAccessibilityActionNameRule = defineRule({
       "FunctionDeclaration:exit": exitFn,
       FunctionExpression: enterFn,
       "FunctionExpression:exit": exitFn,
-      ImportDefaultSpecifier(node) {
-        recordLocal(node.local.name, "shadowed");
-      },
-      ImportNamespaceSpecifier(node) {
-        recordLocal(node.local.name, "shadowed");
-      },
-      ImportSpecifier(node) {
-        recordLocal(node.local.name, "shadowed");
-      },
-      StaticBlock() {
-        pushScope(true);
-      },
-      "StaticBlock:exit": popScope,
-      TSModuleBlock() {
-        pushScope(true);
-      },
-      "TSModuleBlock:exit": popScope,
       VariableDeclarator(node) {
-        const isVar =
-          node.parent?.type === "VariableDeclaration" &&
-          node.parent.kind === "var";
-
-        if (node.id.type === "Identifier") {
-          const fn = unwrapCallback(node.init ?? null);
-
-          if (
-            isVar &&
-            !node.init &&
-            findTargetScope(true)?.locals.has(node.id.name)
-          ) {
-            return;
-          }
-
-          recordLocal(node.id.name, fn ?? "shadowed", isVar);
-
+        if (node.id.type !== "Identifier") {
           return;
         }
 
-        recordPatternShadowed(node.id, isVar);
+        const fn = unwrapCallback(node.init ?? null);
+        recordLocal(node.id.name, fn ?? "shadowed");
       },
       MemberExpression(node) {
-        if (isActionNameMember(node) && !isInsideTypeNode(node)) {
+        if (
+          !node.computed &&
+          node.property.type === "Identifier" &&
+          node.property.name === "actionName" &&
+          !isInsideTypeAnnotation(node)
+        ) {
           markEnclosingFunctions();
         }
       },
       ObjectPattern(node) {
-        if (isInsideTypeNode(node)) {
+        if (isInsideTypeAnnotation(node)) {
           return;
         }
 
         for (const prop of node.properties) {
-          if (prop.type === "Property" && isActionNamePropKey(prop)) {
+          if (
+            prop.type === "Property" &&
+            !prop.computed &&
+            ((prop.key.type === "Identifier" &&
+              prop.key.name === "actionName") ||
+              (prop.key.type === "Literal" && prop.key.value === "actionName"))
+          ) {
             markEnclosingFunctions();
 
             return;
