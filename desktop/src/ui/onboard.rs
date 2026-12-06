@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rune::{Cycle, Edge, El, Shape, Transition, canvas, col, el, row, spacer, text};
+use rune::{Cycle, Edge, El, ScrollSpec, Shape, Transition, canvas, col, el, row, spacer, text};
 
 use super::kit::{self, Field, Kind};
 use super::theme::{TITLEBAR, Theme, motion, radius, space, type_};
@@ -20,9 +20,9 @@ fn page(t: &Theme, content: El) -> El {
     col()
         .w_full()
         .h_full()
-        .pb(space::XL)
         .child(
             row()
+                .key("onboard-head")
                 .w_full()
                 .h(TITLEBAR)
                 .pl(t.band_lead(space::L))
@@ -33,16 +33,32 @@ fn page(t: &Theme, content: El) -> El {
         )
         .child(
             col()
+                .key("onboard-scroll")
+                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(16.0)
                 .px(space::XL)
-                .center()
-                .child(content),
+                .py(space::XL)
+                .items_center()
+                .child(spacer())
+                .child(content)
+                .child(spacer()),
         )
 }
 
 fn panel(t: &Theme, content: El) -> El {
-    kit::card(t, col().w(COLUMN + 2.0 * space::XL).padding(space::XL)).child(content)
+    kit::card(
+        t,
+        col()
+            .key("onboard-panel")
+            .w(COLUMN + 2.0 * space::XL)
+            .padding(space::XL),
+    )
+    .child(content)
 }
 
 fn intro(t: &Theme, title: impl Into<String>, lead: impl Into<String>) -> El {
@@ -490,7 +506,7 @@ pub fn awaiting(t: &Theme, a: &AwaitingEnrollment) -> El {
                 "Waiting for confirmation",
                 format!("Your phone approved this {} for @{}. It joins the account once the network confirms it, usually within a minute.", super::device(), a.handle),
             ))
-            .child(el().h(space::XL))
+            .child(el().h(space::L))
             .child(list)
             .children(a.trouble.map(|trouble| {
                 let words = match trouble {
@@ -498,13 +514,13 @@ pub fn awaiting(t: &Theme, a: &AwaitingEnrollment) -> El {
                     Unreachable::Api => "Can't reach the qop server right now. Your approval is saved here; this keeps checking.",
                 };
                 // Top-aligned: the dot sits on the first line of the wrapped text.
-                kit::surface(row().key("trouble").mt(space::XL).padding(space::M).gap(space::S).items_start(), radius::CONTROL, t.tint)
+                kit::surface(row().key("trouble").mt(space::L).padding(space::M).gap(space::S).items_start(), radius::CONTROL, t.tint)
                     .border(1.0, t.tint_border)
                     .child(kit::dot(t.link, true).mt(6.0))
                     .child(text(words).font(type_::SMALL).color(t.ink).wrap().grow(1.0).min_w(0.0))
                     .transition(Transition::opacity().springs(motion::SWAP))
             }))
-            .child(el().h(space::XL))
+            .child(el().h(space::L))
             .child(row().child(kit::button(t, "stop-waiting", "Stop waiting", Kind::Secondary, |ui: &mut Ui, _| ui.send(Command::StopWaiting))))),
     )
 }

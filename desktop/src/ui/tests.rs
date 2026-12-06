@@ -347,6 +347,70 @@ fn workspace_headers_align_and_settings_opens_from_the_sidebar_footer() {
 }
 
 #[test]
+fn onboarding_panels_stay_below_the_header_at_minimum_window_size() {
+    for scene in [fake::linking_unreachable, fake::welcome_error] {
+        let (tx, _rx) = mpsc::channel();
+        let mut ui = Ui::new(tx);
+        scene(&mut ui);
+        let mut rt = Runtime::new(ui, view, (760.0, 540.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let rect = |key| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let (head, panel) = (rect("onboard-head"), rect("onboard-panel"));
+        assert!(
+            panel[1] >= head[1] + head[3],
+            "panel top {} overlapped header bottom {}",
+            panel[1],
+            head[1] + head[3]
+        );
+        assert!(
+            panel[1] + panel[3] <= 540.0,
+            "panel bottom {} extended past min window height 540",
+            panel[1] + panel[3]
+        );
+    }
+}
+
+#[test]
+fn composer_keeps_send_pinned_to_the_bottom_for_multiline_drafts() {
+    let (mut rt, _rx) = open(fake::chat);
+    let rect = |rt: &Runtime<Ui>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+    let (box1, input1, send1) = (
+        rect(&rt, "composer-box"),
+        rect(&rt, "composer"),
+        rect(&rt, "send"),
+    );
+    assert_eq!(
+        input1[1] + input1[3] / 2.0,
+        send1[1] + send1[3] / 2.0,
+        "single-line input should sit centred beside Send"
+    );
+    assert_eq!(send1[1] + send1[3], box1[1] + box1[3] - 8.0);
+
+    rt.update(|ui, _| ui.composer.replace_text("one\ntwo\nthree\nfour"));
+    rt.frame(1.0 / 60.0);
+    let (box2, send2) = (rect(&rt, "composer-box"), rect(&rt, "send"));
+    assert!(box2[3] > box1[3]);
+    assert_eq!(
+        send2[1] + send2[3],
+        box2[1] + box2[3] - 8.0,
+        "Send should stay pinned to the bottom padding of a multi-line composer"
+    );
+}
+
+#[test]
 fn sending_from_the_composer_emits_send_and_clears_it() {
     let (mut rt, rx) = open(fake::chat);
     click(&mut rt, "composer");

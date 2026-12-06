@@ -634,12 +634,12 @@ fn composer(ui: &Ui, t: &Theme) -> El {
             .pr(space::S)
             .py(space::S)
             .gap(space::M)
-            .items_center(),
+            .items_end(),
         radius::PANEL,
         t.element,
     )
     .border(1.0, ring)
-    .child(col().grow(1.0).min_w(0.0).child(input))
+    .child(col().grow(1.0).min_w(0.0).py(TEXT_INSET).child(input))
     .child(kit::button(
         t,
         "send",
@@ -668,6 +668,9 @@ fn composer(ui: &Ui, t: &Theme) -> El {
         )
         .child(bar)
 }
+
+/// Vertical inset of the composer's text so one line sits centred beside the 32 pt Send button.
+const TEXT_INSET: f32 = (32.0 - 20.0) / 2.0;
 
 fn page_body(t: &Theme, lead: &str, content: El) -> El {
     col()
