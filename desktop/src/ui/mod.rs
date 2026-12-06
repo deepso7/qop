@@ -87,11 +87,18 @@ impl Ui {
             self.confirm_unlink = false;
             return;
         };
-        if self.selected.as_ref().is_some_and(|id| linked.conversation(id).is_none()) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| linked.conversation(id).is_none())
+        {
             self.selected = None;
         }
         // A lookup for the handle still in the New chat field resolved: open its chat once.
-        if let NewChat::Resolved { handle, conversation } = &linked.new_chat
+        if let NewChat::Resolved {
+            handle,
+            conversation,
+        } = &linked.new_chat
             && self.pane == Pane::NewChat
             && normalize_handle(&self.new_chat_field.text) == *handle
         {
@@ -108,11 +115,12 @@ impl Ui {
 
     /// Switches the main pane. The engine marks what arrives in the open chat read only while it
     /// is on screen, so leaving the chat says so and coming back opens it again.
-    pub fn show(&mut self, pane: Pane) {
+    pub fn show(&mut self, pane: Pane, tx: &mut Tx) {
         self.confirm_unlink = false;
         if pane == self.pane {
             return;
         }
+        tx.instant();
         self.pane = pane;
         match (pane, self.selected.clone()) {
             (Pane::Chat, Some(id)) => self.send(Command::OpenConversation(id)),
@@ -134,7 +142,9 @@ impl Ui {
 
     /// The open conversation's messages.
     fn thread(&self) -> Option<&[crate::model::Message]> {
-        let Phase::Linked(linked) = &self.model.phase else { return None };
+        let Phase::Linked(linked) = &self.model.phase else {
+            return None;
+        };
         Some(&linked.conversation(self.selected.as_ref()?)?.messages)
     }
 
@@ -168,14 +178,21 @@ impl Ui {
         let text = self.composer.text.trim();
         let units = text.encode_utf16().count();
         if units > MAX_TEXT_UNITS {
-            return Some(format!("Too long to send: {units} of {MAX_TEXT_UNITS} characters"));
+            return Some(format!(
+                "Too long to send: {units} of {MAX_TEXT_UNITS} characters"
+            ));
         }
-        let Phase::Linked(linked) = &self.model.phase else { return None };
+        let Phase::Linked(linked) = &self.model.phase else {
+            return None;
+        };
         let frame = ChatFrame {
             from_handle: linked.account.handle.clone(),
             // Same length as the engine's id and timestamp, so the same size.
             id: "00000000-0000-4000-8000-000000000000".into(),
-            sent_at: self.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            sent_at: self
+                .now
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
             text: text.to_owned(),
         };
         (frame.encode() == Err(ChatError::Oversized)).then(|| "Too long to send".to_owned())
@@ -183,7 +200,9 @@ impl Ui {
 
     fn send_message(&mut self) {
         let text = self.composer.text.trim().to_owned();
-        let Some(conversation) = self.selected.clone() else { return };
+        let Some(conversation) = self.selected.clone() else {
+            return;
+        };
         if text.is_empty() || self.composer_error().is_some() {
             return;
         }
@@ -198,7 +217,8 @@ impl Ui {
     }
 
     fn copied(&self) -> bool {
-        self.copied_at.is_some_and(|at| self.clock - at < COPIED_FOR)
+        self.copied_at
+            .is_some_and(|at| self.clock - at < COPIED_FOR)
     }
 
     /// Whether a ticking countdown is on screen, so `poll` refreshes `now` every second.
@@ -228,8 +248,15 @@ pub fn device() -> &'static str {
 
 /// The short distribution name from os-release text: `NAME="Fedora Linux"` gives `Fedora`.
 fn distro_name(release: &str) -> Option<String> {
-    let name = release.lines().find_map(|l| l.strip_prefix("NAME="))?.trim().trim_matches(['"', '\'']);
-    let name = name.trim_end_matches(" GNU/Linux").trim_end_matches(" Linux").trim();
+    let name = release
+        .lines()
+        .find_map(|l| l.strip_prefix("NAME="))?
+        .trim()
+        .trim_matches(['"', '\'']);
+    let name = name
+        .trim_end_matches(" GNU/Linux")
+        .trim_end_matches(" Linux")
+        .trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
 
@@ -238,22 +265,38 @@ pub fn normalize_handle(s: &str) -> String {
     s.trim().trim_start_matches('@').to_lowercase()
 }
 
-/// Root view: the current phase's screen, crossfading and lifting in when the phase changes.
+/// Root view: the linked workspace or the animated onboarding screens.
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let t = Theme { controls_lead: cx.chrome_insets().leading, ..Theme::new(cx.system_dark()) };
+    let t = Theme {
+        controls_lead: cx.chrome_insets().leading,
+        ..Theme::new(cx.system_dark())
+    };
+    let root = col().key("root").w_full().h_full();
     let (key, screen) = match &ui.model.phase {
         Phase::Starting => ("starting", onboard::starting(&t)),
         Phase::EnterHandle(e) => ("enter-handle", onboard::enter_handle(ui, &t, e)),
-        Phase::Pairing(p) => ("pairing", onboard::pairing(ui, &t, &p.handle, p.offer.as_ref(), p.relay, false)),
+        Phase::Pairing(p) => (
+            "pairing",
+            onboard::pairing(ui, &t, &p.handle, p.offer.as_ref(), p.relay, false),
+        ),
         Phase::AwaitingEnrollment(a) => match &a.recovery {
-            Some(offer) => ("recovery", onboard::pairing(ui, &t, &a.handle, Some(offer), a.relay, true)),
+            Some(offer) => (
+                "recovery",
+                onboard::pairing(ui, &t, &a.handle, Some(offer), a.relay, true),
+            ),
             None => ("awaiting", onboard::awaiting(&t, a)),
         },
-        Phase::Linked(l) => ("linked", linked::linked(ui, &t, l)),
+        // The native sidebar material sits below Rune's surface; an ancestor fill would cover it.
+        Phase::Linked(l) => {
+            return root.child(linked::linked(ui, &t, l).key("linked").w_full().h_full());
+        }
         Phase::Revoked(r) => ("revoked", onboard::revoked(&t, r)),
     };
-    let enter = Transition::offset(0.0, 10.0).combined(Transition::opacity()).springs(motion::SCREEN);
-    col().key("root").w_full().h_full().fill(t.paper).child(screen.key(key).w_full().h_full().transition(enter))
+    let enter = Transition::offset(0.0, 10.0)
+        .combined(Transition::opacity())
+        .springs(motion::SCREEN);
+    root.fill(t.paper)
+        .child(screen.key(key).w_full().h_full().transition(enter))
 }
 
 /// Refreshes the clock-driven bits: countdowns each second, relative times each half minute, and
@@ -267,18 +310,24 @@ pub fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     }
     let now = SystemTime::now();
     let step = if ui.counting_down() { 1 } else { 30 };
-    let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / step;
+    let secs = |t: SystemTime| {
+        t.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            / step
+    };
     if secs(now) != secs(ui.now) {
         ui.now = now;
         changed = true;
     }
-    let into = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+    let into = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_millis());
     tx.wake_after(Duration::from_millis(u64::from(1000 - into)) + Duration::from_secs(step - 1));
     changed
 }
 
 /// ⌘N opens New chat, ⌘, opens Settings, Escape goes back to the chat.
-pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+pub fn on_key(ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(ui.model.phase, Phase::Linked(_)) {
         return false;
     }
@@ -288,7 +337,7 @@ pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
         Key::Escape if ui.pane != Pane::Chat => Pane::Chat,
         _ => return false,
     };
-    ui.show(pane);
+    ui.show(pane, tx);
     true
 }
 
