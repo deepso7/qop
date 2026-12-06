@@ -118,6 +118,47 @@ const signJwt = (
 const envValue = (env: NodeJS.ProcessEnv, name: string) =>
   env[name]?.trim() || undefined;
 
+const BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+
+/**
+ * Read a secret from an inline env var or a `*_FILE` path, never both. Inline
+ * values starting with `rawPrefix` are used as-is; anything else must be base64.
+ */
+const loadSecret = async (
+  env: NodeJS.ProcessEnv,
+  inline: string,
+  file: string,
+  rawPrefix: string
+) => {
+  const value = envValue(env, inline);
+  const filePath = envValue(env, file);
+
+  if (value && filePath) {
+    throw new Error(`Set only one of ${inline} or ${file}`);
+  }
+
+  if (filePath) {
+    return await readFile(filePath, "utf-8");
+  }
+
+  if (!value) {
+    return;
+  }
+
+  if (value.startsWith(rawPrefix)) {
+    return value;
+  }
+
+  const compact = value.replaceAll(/\s/gu, "");
+
+  if (compact === "" || !BASE64.test(compact)) {
+    throw new Error(`${inline} is not valid base64 or raw ${rawPrefix} data`);
+  }
+
+  return Buffer.from(compact, "base64").toString("utf-8");
+};
+
 const decodeReason = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ reason: Schema.optional(Schema.String) })
@@ -451,12 +492,18 @@ export const makeFcm = (config: FcmConfig, deps: FcmDeps = {}) => {
 export const loadApnsConfig = async (
   env: NodeJS.ProcessEnv
 ): Promise<ApnsConfig | undefined> => {
-  const keyFile = envValue(env, "QOP_APNS_KEY_FILE");
+  const keyPem = await loadSecret(
+    env,
+    "QOP_APNS_KEY",
+    "QOP_APNS_KEY_FILE",
+    "-----BEGIN"
+  );
+
   const keyId = envValue(env, "QOP_APNS_KEY_ID");
   const teamId = envValue(env, "QOP_APNS_TEAM_ID");
   const topic = envValue(env, "QOP_APNS_TOPIC");
   const environment = envValue(env, "QOP_APNS_ENVIRONMENT") ?? "production";
-  const values = [keyFile, keyId, teamId, topic];
+  const values = [keyPem, keyId, teamId, topic];
 
   if (values.every((value) => value === undefined)) {
     if (envValue(env, "QOP_APNS_ENVIRONMENT") !== undefined) {
@@ -466,9 +513,9 @@ export const loadApnsConfig = async (
     return undefined;
   }
 
-  if (!keyFile || !keyId || !teamId || !topic) {
+  if (!keyPem || !keyId || !teamId || !topic) {
     throw new Error(
-      "APNs push requires QOP_APNS_KEY_FILE, QOP_APNS_KEY_ID, QOP_APNS_TEAM_ID, and QOP_APNS_TOPIC"
+      "APNs push requires QOP_APNS_KEY (or QOP_APNS_KEY_FILE), QOP_APNS_KEY_ID, QOP_APNS_TEAM_ID, and QOP_APNS_TOPIC"
     );
   }
 
@@ -488,13 +535,14 @@ export const loadApnsConfig = async (
     throw new Error("QOP_APNS_TOPIC must be an app bundle ID");
   }
 
-  const key = createPrivateKey(await readFile(keyFile, "utf-8"));
+  // Single-line env vars often carry PEM newlines as literal `\n` escapes.
+  const key = createPrivateKey(keyPem.replaceAll("\\n", "\n"));
 
   if (
     key.asymmetricKeyType !== "ec" ||
     key.asymmetricKeyDetails?.namedCurve !== "prime256v1"
   ) {
-    throw new Error("QOP_APNS_KEY_FILE must be a P-256 (.p8) private key");
+    throw new Error("QOP_APNS_KEY must be a P-256 (.p8) private key");
   }
 
   return { environment, key, keyId, teamId, topic };
@@ -504,13 +552,19 @@ export const loadApnsConfig = async (
 export const loadFcmConfig = async (
   env: NodeJS.ProcessEnv
 ): Promise<FcmConfig | undefined> => {
-  const file = envValue(env, "QOP_FCM_SERVICE_ACCOUNT_FILE");
+  const json = await loadSecret(
+    env,
+    "QOP_FCM_SERVICE_ACCOUNT_JSON",
+    "QOP_FCM_SERVICE_ACCOUNT_FILE",
+    "{"
+  );
+
   const projectOverride = envValue(env, "QOP_FCM_PROJECT_ID");
 
-  if (!file) {
+  if (json === undefined) {
     if (projectOverride !== undefined) {
       throw new Error(
-        "QOP_FCM_PROJECT_ID is set without QOP_FCM_SERVICE_ACCOUNT_FILE"
+        "QOP_FCM_PROJECT_ID is set without QOP_FCM_SERVICE_ACCOUNT_JSON or QOP_FCM_SERVICE_ACCOUNT_FILE"
       );
     }
 
@@ -519,11 +573,11 @@ export const loadFcmConfig = async (
 
   const account = Schema.decodeUnknownOption(
     Schema.fromJsonString(ServiceAccount)
-  )(await readFile(file, "utf-8"));
+  )(json);
 
   if (account._tag === "None") {
     throw new Error(
-      "QOP_FCM_SERVICE_ACCOUNT_FILE must be a service account JSON with client_email, private_key, and project_id"
+      "FCM service account must be JSON with client_email, private_key, and project_id"
     );
   }
 

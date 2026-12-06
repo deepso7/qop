@@ -216,6 +216,42 @@ describe("APNs", () => {
     await expect(
       loadApnsConfig({ ...env, QOP_APNS_ENVIRONMENT: "staging" })
     ).rejects.toThrow("QOP_APNS_ENVIRONMENT");
+    await expect(
+      loadApnsConfig({ ...env, QOP_APNS_KEY: "inline" })
+    ).rejects.toThrow("Set only one of QOP_APNS_KEY or QOP_APNS_KEY_FILE");
+
+    await writeFile(keyFile, "");
+    await expect(loadApnsConfig(env)).rejects.toThrow("requires");
+  });
+
+  it("reads inline keys as raw, escaped, or base64 PEM", async () => {
+    const pem = ecKeys.privateKey
+      .export({ format: "pem", type: "pkcs8" })
+      .toString();
+
+    const env = {
+      QOP_APNS_KEY_ID: "KEYID12345",
+      QOP_APNS_TEAM_ID: "TEAMID1234",
+      QOP_APNS_TOPIC: "dev.qop.app",
+    };
+
+    const loaded = await Promise.all(
+      [
+        pem,
+        pem.replaceAll("\n", "\\n"),
+        Buffer.from(pem).toString("base64"),
+      ].map((key) => loadApnsConfig({ ...env, QOP_APNS_KEY: key }))
+    );
+
+    expect(
+      loaded.map((apns) =>
+        apns?.key.export({ format: "pem", type: "pkcs8" }).toString()
+      )
+    ).toEqual([pem, pem, pem]);
+
+    await expect(loadApnsConfig({ ...env, QOP_APNS_KEY: "!" })).rejects.toThrow(
+      "not valid base64"
+    );
   });
 });
 
@@ -356,5 +392,40 @@ describe("FCM", () => {
       tokenUri: "https://oauth2.googleapis.com/token",
     });
     expect(loaded?.key satisfies KeyObject | undefined).toBeDefined();
+    await expect(
+      loadFcmConfig({
+        QOP_FCM_SERVICE_ACCOUNT_FILE: file,
+        QOP_FCM_SERVICE_ACCOUNT_JSON: "{}",
+      })
+    ).rejects.toThrow(
+      "Set only one of QOP_FCM_SERVICE_ACCOUNT_JSON or QOP_FCM_SERVICE_ACCOUNT_FILE"
+    );
+
+    await writeFile(file, "");
+    await expect(
+      loadFcmConfig({ QOP_FCM_SERVICE_ACCOUNT_FILE: file })
+    ).rejects.toThrow("service account");
+  });
+
+  it("reads inline service accounts as raw or base64 JSON", async () => {
+    const json = JSON.stringify({
+      client_email: "a@b",
+      private_key: rsaKeys.privateKey.export({ format: "pem", type: "pkcs8" }),
+      project_id: "p",
+    });
+
+    const loaded = await Promise.all(
+      [json, Buffer.from(json).toString("base64")].map((value) =>
+        loadFcmConfig({ QOP_FCM_SERVICE_ACCOUNT_JSON: value })
+      )
+    );
+
+    for (const config of loaded) {
+      expect(config).toMatchObject({ clientEmail: "a@b", projectId: "p" });
+    }
+
+    await expect(
+      loadFcmConfig({ QOP_FCM_SERVICE_ACCOUNT_JSON: "!" })
+    ).rejects.toThrow("not valid base64");
   });
 });

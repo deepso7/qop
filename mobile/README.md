@@ -10,6 +10,14 @@ Chat authorization is checked against the registry on first use of each transpor
 
 Use Node.js 22.19 or later in the 22.x line, or Node.js 24 or newer. The SQLite tests use Node’s built-in SQLite module, and pnpm enforces the supported Node versions.
 
+## Secrets (Infisical)
+
+App config lives in Infisical under the `/mobile` folder (project in the root `.infisical.yaml`). Run `infisical login` once, then:
+
+- **Dev:** `pnpm with-env mobile -- pnpm --filter mobile dev` injects the `dev` secrets.
+- **Release:** `mobile/scripts/release.sh <preview|production>` (`pnpm --filter mobile release:preview`, `pnpm --filter mobile release:production`) re-runs itself under Infisical with the matching env (`preview`, `prod`). `GOOGLE_SERVICES_JSON_B64` is decoded to a temporary `GOOGLE_SERVICES_JSON` file. Set `QOP_SKIP_INFISICAL=1` to build with your local env instead.
+- **EAS-hosted builds:** `pnpm --filter mobile env:sync <dev|preview|prod> [--dry-run]` copies `/mobile` into the matching EAS environment. `EXPO_PUBLIC_*` and `QOP_APNS_ENVIRONMENT` are plaintext, `GOOGLE_SERVICES_JSON_B64` becomes a secret `GOOGLE_SERVICES_JSON` file, and everything else is sensitive. Output lists names only, never values.
+
 ## Get started
 
 1. Install dependencies
@@ -77,7 +85,7 @@ These checks require two development builds connected to the configured registry
 - Rotate a device key. The old live connection may continue, but the old key must fail verification after reconnecting. The replacement device must connect successfully.
 - Trigger dropped native events or queue overflow in a debug build. Check that invalidated connections cannot deliver chat messages and that relay reservation and messaging recover after restarting the endpoint.
 
-EAS profiles pin Node.js 24.22.0 to match the local validation runtime.
+EAS profiles pin Node.js 24.22.1 and pnpm 12.15.0 to match the root `package.json`.
 
 ### minip2p regression coverage
 

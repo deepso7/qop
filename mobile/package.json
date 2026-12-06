@@ -8,10 +8,12 @@
     "preview": "APP_VARIANT=preview expo start",
     "start": "expo start",
     "icons:generate": "node ./scripts/generate-app-icons.mjs",
+    "env:sync": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON ./scripts/sync-eas-env.ts",
     "reset-project": "node ./scripts/reset-project.js",
     "android": "APP_VARIANT=development expo run:android",
     "ios": "APP_VARIANT=development expo run:ios",
     "release:preview": "./scripts/release.sh preview",
+    "release:production": "./scripts/release.sh production",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
