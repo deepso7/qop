@@ -6,6 +6,113 @@ type FnNode =
   | ESTree.FunctionDeclaration
   | ESTree.FunctionExpression;
 
+type LocalBinding = FnNode | "shadowed";
+
+interface ScopeFrame {
+  readonly locals: Map<string, LocalBinding>;
+  readonly refs: { readonly name: string; readonly node: ESTree.Node }[];
+}
+
+const isInsideTypeNode = (node: ESTree.Node): boolean => {
+  let child: ESTree.Node = node;
+  let cur = node.parent;
+
+  while (cur) {
+    if (
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSTypeAssertion"
+    ) {
+      if (cur.typeAnnotation === child) {
+        return true;
+      }
+    } else if (cur.type === "TSInstantiationExpression") {
+      if (cur.typeArguments === child) {
+        return true;
+      }
+    } else if (
+      cur.type !== "TSNonNullExpression" &&
+      cur.type.startsWith("TS")
+    ) {
+      return true;
+    }
+
+    child = cur;
+    cur = cur.parent;
+  }
+
+  return false;
+};
+
+const collectPatternNames = (
+  pattern: ESTree.Node | null | undefined,
+  names: string[]
+): void => {
+  if (!pattern) {
+    return;
+  }
+
+  if (pattern.type === "Identifier") {
+    names.push(pattern.name);
+
+    return;
+  }
+
+  if (pattern.type === "AssignmentPattern") {
+    collectPatternNames(pattern.left, names);
+
+    return;
+  }
+
+  if (pattern.type === "RestElement") {
+    collectPatternNames(pattern.argument, names);
+
+    return;
+  }
+
+  if (pattern.type === "ArrayPattern") {
+    for (const elem of pattern.elements) {
+      collectPatternNames(elem, names);
+    }
+
+    return;
+  }
+
+  if (pattern.type === "ObjectPattern") {
+    for (const prop of pattern.properties) {
+      if (prop.type === "Property") {
+        collectPatternNames(prop.value, names);
+      } else {
+        collectPatternNames(prop.argument, names);
+      }
+    }
+  }
+};
+
+const isActionNamePropKey = (prop: ESTree.Property): boolean => {
+  if (!prop.computed && prop.key.type === "Identifier") {
+    return prop.key.name === "actionName";
+  }
+
+  if (prop.key.type === "Literal") {
+    return prop.key.value === "actionName";
+  }
+
+  return false;
+};
+
+const isActionNameMember = (node: ESTree.MemberExpression): boolean => {
+  if (!node.computed && node.property.type === "Identifier") {
+    return node.property.name === "actionName";
+  }
+
+  if (node.computed && node.property.type === "Literal") {
+    return node.property.value === "actionName";
+  }
+
+  return false;
+};
+
 const unwrapCallback = (init: ESTree.Expression | null): FnNode | null => {
   if (!init) {
     return null;
@@ -41,11 +148,6 @@ const unwrapCallback = (init: ESTree.Expression | null): FnNode | null => {
   return null;
 };
 
-interface ScopeFrame {
-  readonly locals: Map<string, FnNode>;
-  readonly refs: { readonly name: string; readonly node: ESTree.Node }[];
-}
-
 /** Require `onAccessibilityAction` handlers to read `actionName` at runtime (member access or destructuring). */
 export const requireAccessibilityActionNameRule = defineRule({
   meta: {
@@ -74,16 +176,17 @@ export const requireAccessibilityActionNameRule = defineRule({
       scopeStack.push({ locals: new Map(), refs: [] });
     };
 
-    const resolveInAncestors = (name: string): FnNode | null => {
-      for (let i = scopeStack.length - 1; i >= 0; i -= 1) {
-        const found = scopeStack[i]?.locals.get(name);
+    const recordLocal = (name: string, binding: LocalBinding) => {
+      scopeStack.at(-1)?.locals.set(name, binding);
+    };
 
-        if (found) {
-          return found;
-        }
+    const recordPatternShadowed = (pattern: ESTree.Node | null | undefined) => {
+      const names: string[] = [];
+      collectPatternNames(pattern, names);
+
+      for (const name of names) {
+        recordLocal(name, "shadowed");
       }
-
-      return null;
     };
 
     const popScope = () => {
@@ -98,6 +201,10 @@ export const requireAccessibilityActionNameRule = defineRule({
       for (const ref of frame.refs) {
         const local = frame.locals.get(ref.name);
 
+        if (local === "shadowed") {
+          continue;
+        }
+
         if (local) {
           if (local.params.length === 0 || !fnChecksActionName.has(local)) {
             context.report({
@@ -111,13 +218,17 @@ export const requireAccessibilityActionNameRule = defineRule({
       }
     };
 
-    const recordLocal = (name: string, fn: FnNode) => {
-      scopeStack.at(-1)?.locals.set(name, fn);
-    };
-
     const enterFn = (node: FnNode) => {
       fnStack.push(node);
       pushScope();
+
+      if (node.type === "FunctionExpression" && node.id?.name) {
+        recordLocal(node.id.name, node);
+      }
+
+      for (const param of node.params) {
+        recordPatternShadowed(param);
+      }
     };
 
     const exitFn = () => {
@@ -130,6 +241,16 @@ export const requireAccessibilityActionNameRule = defineRule({
       "ArrowFunctionExpression:exit": exitFn,
       BlockStatement: pushScope,
       "BlockStatement:exit": popScope,
+      CatchClause(node) {
+        pushScope();
+        recordPatternShadowed(node.param);
+      },
+      "CatchClause:exit": popScope,
+      ClassDeclaration(node) {
+        if (node.id?.name) {
+          recordLocal(node.id.name, "shadowed");
+        }
+      },
       FunctionDeclaration(node) {
         if (node.id?.name) {
           recordLocal(node.id.name, node);
@@ -140,34 +261,37 @@ export const requireAccessibilityActionNameRule = defineRule({
       "FunctionDeclaration:exit": exitFn,
       FunctionExpression: enterFn,
       "FunctionExpression:exit": exitFn,
+      ImportDefaultSpecifier(node) {
+        recordLocal(node.local.name, "shadowed");
+      },
+      ImportNamespaceSpecifier(node) {
+        recordLocal(node.local.name, "shadowed");
+      },
+      ImportSpecifier(node) {
+        recordLocal(node.local.name, "shadowed");
+      },
       VariableDeclarator(node) {
-        if (node.id.type !== "Identifier") {
+        if (node.id.type === "Identifier") {
+          const fn = unwrapCallback(node.init ?? null);
+          recordLocal(node.id.name, fn ?? "shadowed");
+
           return;
         }
 
-        const fn = unwrapCallback(node.init ?? null);
-
-        if (fn) {
-          recordLocal(node.id.name, fn);
-        }
+        recordPatternShadowed(node.id);
       },
       MemberExpression(node) {
-        if (
-          !node.computed &&
-          node.property.type === "Identifier" &&
-          node.property.name === "actionName"
-        ) {
+        if (isActionNameMember(node) && !isInsideTypeNode(node)) {
           markEnclosingFunctions();
         }
       },
       ObjectPattern(node) {
+        if (isInsideTypeNode(node)) {
+          return;
+        }
+
         for (const prop of node.properties) {
-          if (
-            prop.type === "Property" &&
-            !prop.computed &&
-            prop.key.type === "Identifier" &&
-            prop.key.name === "actionName"
-          ) {
+          if (prop.type === "Property" && isActionNamePropKey(prop)) {
             markEnclosingFunctions();
 
             return;
@@ -212,22 +336,7 @@ export const requireAccessibilityActionNameRule = defineRule({
         }
       },
       "Program:exit"() {
-        const [root] = scopeStack;
-
-        if (!root) {
-          return;
-        }
-
-        for (const ref of root.refs) {
-          const fn = resolveInAncestors(ref.name);
-
-          if (fn && (fn.params.length === 0 || !fnChecksActionName.has(fn))) {
-            context.report({
-              messageId: "missingActionCheck",
-              node: ref.node,
-            });
-          }
-        }
+        popScope();
       },
     };
   },

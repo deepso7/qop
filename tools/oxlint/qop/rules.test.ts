@@ -78,9 +78,11 @@ const BadView = withUniwind(View);
 export const Bad = ({
   items,
   ts,
+  user,
 }: {
   items: readonly string[];
   ts: number;
+  user: { readonly name: string };
 }) => {
   const [, setY] = useState(0);
   const fmt = new Intl.DateTimeFormat("en-US");
@@ -95,6 +97,8 @@ export const Bad = ({
       <BadView>
         <View>raw text</View>
         {items.length && <TouchableOpacity />}
+        {user.name && <TouchableOpacity />}
+        {new Set().size && <TouchableOpacity />}
         <div>{fmt.format(ts) + makeFmt().format(ts)}</div>
       </BadView>
     </ScrollView>
@@ -104,8 +108,9 @@ export const Bad = ({
       )
     );
 
-    assert.ok(
-      codes.includes("qop(no-rn-falsy-and)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(no-rn-falsy-and)").length,
+      3,
       `got: ${codes.join(",")}`
     );
     assert.ok(codes.includes("qop(no-rn-raw-text)"), `got: ${codes.join(",")}`);
@@ -157,6 +162,8 @@ export const Good = ({
     <View>
       {count > 0 ? <Text>{fmt.format(timestamp)}</Text> : null}
       {showTitle && <Pressable />}
+      {{ length: true }.length && <Pressable />}
+      {{ size: true }.size && <Pressable />}
     </View>
   );
 };
@@ -187,7 +194,7 @@ export const bad = [fs, View];
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
 
-  it("flags SQL string-literal dashes, wrong-connection exclusive txn, type-only/hoisted a11y handlers, and bare/void haptics", async () => {
+  it("flags quoted-SQL migrations, computed type keys, wrong-connection exclusive txn, and bare/void haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -200,25 +207,30 @@ interface SqliteDb {
   readonly withExclusiveTransactionAsync: (fn: () => Promise<void>) => Promise<void>;
 }
 
+const keys = { actionName: "actionName" } as const;
+
 export const migrate = async (db: SqliteDb) => {
   await db.execAsync(\`
-    CREATE TABLE contacts (note TEXT DEFAULT '--');
+    CREATE TABLE contacts (note TEXT DEFAULT '-- PRAGMA user_version = 5');
     PRAGMA user_version = 7;
+  \`);
+
+  await db.execAsync(\`
+    CREATE TABLE "contact--archive" (id INTEGER);
+    PRAGMA user_version = 8;
   \`);
 
   await db.withExclusiveTransactionAsync(async () => {
     await db.execAsync(\`
       ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
-      PRAGMA user_version = 8;
+      PRAGMA user_version = 9;
     \`);
   });
 };
 
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleCast = (event: unknown) => {
-    const typed = event as { readonly actionName: string };
-
-    if (typed) {
+  const handleCast = (event: { readonly [keys.actionName]?: string }) => {
+    if (event) {
       Haptics.selectionAsync();
       onToggle();
     }
@@ -244,7 +256,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
 
     assert.equal(
       codes.filter((c) => c === "qop(no-untransacted-migration)").length,
-      2,
+      3,
       `got: ${codes.join(",")}`
     );
     assert.equal(
@@ -260,7 +272,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     );
   });
 
-  it("allows BEGIN..COMMIT, withTransactionAsync, withExclusiveTransactionAsync, destructured a11y handlers, and caught haptics", async () => {
+  it("allows BEGIN..COMMIT, SQL keyword strings, shadowed a11y params, quoted destructuring keys, and caught haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -277,6 +289,8 @@ interface SqliteDb {
 }
 
 export const migrate = async (db: SqliteDb) => {
+  await db.execAsync("SELECT 'ALTER TABLE contacts ADD COLUMN x INT; PRAGMA user_version = 7';");
+
   await db.execAsync(\`
     BEGIN;
     ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -299,9 +313,23 @@ export const migrate = async (db: SqliteDb) => {
   });
 };
 
+// oxlint-disable-next-line func-style
+function handleAction() {
+  return "outer";
+}
+
+export const DirectShadowedRow = ({
+  // oxlint-disable-next-line no-shadow
+  handleAction,
+}: {
+  handleAction: (event: { readonly nativeEvent: { readonly actionName: string } }) => void;
+}) => <Pressable onAccessibilityAction={handleAction} />;
+
+export const outerRef = handleAction;
+
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
   const handleDestructured = ({
-    nativeEvent: { actionName: action },
+    nativeEvent: { "actionName": action },
   }: {
     readonly nativeEvent: { readonly actionName: string };
   }) => {

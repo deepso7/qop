@@ -1,7 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
+const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/giu;
+
+const USER_VERSION_STMT_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
 
@@ -10,8 +12,69 @@ const BEGIN_RE =
 
 const COMMIT_RE = /^\s*COMMIT(?:\s+TRANSACTION)?\s*$/iu;
 
-/** Strip `--` and block comments while preserving single-quoted SQL string literals. */
-const stripSqlComments = (sql: string): string => {
+const scanDoubledQuote = (
+  sql: string,
+  start: number,
+  quote: string
+): number => {
+  let i = start + 1;
+
+  while (i < sql.length) {
+    if (sql[i] === quote) {
+      if (sql[i + 1] === quote) {
+        i += 2;
+        continue;
+      }
+
+      return i + 1;
+    }
+
+    i += 1;
+  }
+
+  return sql.length;
+};
+
+const scanBracketIdentifier = (sql: string, start: number): number => {
+  let i = start + 1;
+
+  while (i < sql.length) {
+    if (sql[i] === "]") {
+      return i + 1;
+    }
+
+    i += 1;
+  }
+
+  return sql.length;
+};
+
+const scanLineComment = (sql: string, start: number): number => {
+  let i = start + 2;
+
+  while (i < sql.length && sql[i] !== "\n") {
+    i += 1;
+  }
+
+  return i;
+};
+
+const scanBlockComment = (sql: string, start: number): number => {
+  let i = start + 2;
+
+  while (i + 1 < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+    i += 1;
+  }
+
+  return i + 2;
+};
+
+/**
+ * Strip SQLite comments and neutralize single-quoted string literals and
+ * quoted identifiers (`"..."`, `` `...` ``, `[...]`) so keywords, `--`, `/*`,
+ * or `;` inside literals or identifiers never confuse migration detection.
+ */
+const sanitizeSql = (sql: string): string => {
   let out = "";
   let i = 0;
 
@@ -20,44 +83,31 @@ const stripSqlComments = (sql: string): string => {
     const next = sql[i + 1];
 
     if (ch === "'") {
-      out += ch;
-      i += 1;
+      i = scanDoubledQuote(sql, i, "'");
+      out += "''";
+      continue;
+    }
 
-      while (i < sql.length) {
-        const inner = sql[i];
-        out += inner;
-        i += 1;
+    if (ch === '"' || ch === "`") {
+      i = scanDoubledQuote(sql, i, ch);
+      out += '"_"';
+      continue;
+    }
 
-        if (inner === "'" && sql[i] === "'") {
-          out += "'";
-          i += 1;
-        } else if (inner === "'") {
-          break;
-        }
-      }
-
+    if (ch === "[") {
+      i = scanBracketIdentifier(sql, i);
+      out += '"_"';
       continue;
     }
 
     if (ch === "-" && next === "-") {
-      i += 2;
-
-      while (i < sql.length && sql[i] !== "\n") {
-        i += 1;
-      }
-
+      i = scanLineComment(sql, i);
       out += " ";
       continue;
     }
 
     if (ch === "/" && next === "*") {
-      i += 2;
-
-      while (i + 1 < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
-        i += 1;
-      }
-
-      i += 2;
+      i = scanBlockComment(sql, i);
       out += " ";
       continue;
     }
@@ -85,6 +135,26 @@ const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   }
 
   return null;
+};
+
+const findMaxMigrationVersion = (cleanSql: string): number | null => {
+  let maxVersion: number | null = null;
+
+  for (const match of cleanSql.matchAll(USER_VERSION_RE)) {
+    const verStr = match.groups?.ver;
+
+    if (!verStr) {
+      continue;
+    }
+
+    const version = Math.trunc(Number(verStr));
+
+    if (maxVersion === null || version > maxVersion) {
+      maxVersion = version;
+    }
+  }
+
+  return maxVersion;
 };
 
 const isDdlAndVersionInsideSameTransaction = (cleanSql: string): boolean => {
@@ -126,7 +196,7 @@ const isDdlAndVersionInsideSameTransaction = (cleanSql: string): boolean => {
     }
 
     const isDdl = DDL_RE.test(stmt);
-    const isVersion = USER_VERSION_RE.test(stmt);
+    const isVersion = USER_VERSION_STMT_RE.test(stmt);
 
     if (inTxn) {
       if (isDdl) {
@@ -262,16 +332,10 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
-        const cleanSql = stripSqlComments(sql);
-        const versionStr = USER_VERSION_RE.exec(cleanSql)?.groups?.ver;
+        const cleanSql = sanitizeSql(sql);
+        const version = findMaxMigrationVersion(cleanSql);
 
-        if (!versionStr) {
-          return;
-        }
-
-        const version = Math.trunc(Number(versionStr));
-
-        if (version < 6 || !DDL_RE.test(cleanSql)) {
+        if (version === null || version < 6 || !DDL_RE.test(cleanSql)) {
           return;
         }
 
@@ -280,7 +344,7 @@ export const noUntransactedMigrationRule = defineRule({
         }
 
         context.report({
-          data: { version: versionStr },
+          data: { version: String(version) },
           messageId: "untransacted",
           node: arg ?? node,
         });
