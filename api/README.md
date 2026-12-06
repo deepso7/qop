@@ -56,7 +56,7 @@ Pass the variables from `.env.example` as container environment variables. The c
 Vercel runs `src/vercel.ts`, a fetch handler over the same routes, as a Node.js function. `vercel.json` installs only the API's workspace dependencies and runs the build. Vercel then deploys `.vercel/output` as-is rather than compiling TypeScript itself, because its TypeScript builder doesn't work with TypeScript 7. Project setup:
 
 - Set **Root Directory** to `api` and keep "Include files outside the root directory" enabled.
-- Add the variables from `.env.example` except `PORT`, plus `ENABLE_EXPERIMENTAL_COREPACK=1` so the build uses the pnpm version pinned in the root `package.json`. Maintainers using Infisical can keep these in sync via Infisical's native Vercel Secret Sync pointed at `/api`.
+- Add the variables from `.env.example` except `PORT`. Maintainers using Infisical can keep these in sync via Infisical's native Vercel Secret Sync pointed at `/api`.
 - Use Neon's pooled connection string (the `-pooler` host, with `sslmode=require`) for `DATABASE_URL`, and put the function region next to the database.
 
 Vercel only pins Node majors, so the install skips the root `engines` check on the exact Node version.
