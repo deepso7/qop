@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
@@ -24,16 +24,19 @@ const OxlintOutputSchema = Schema.Struct({
   ),
 });
 
-const lintFixture = (relPath: string, code: string) =>
+const lintFixture = (baseDir: string, fileName: string, code: string) =>
   Effect.acquireUseRelease(
     Effect.promise(async () => {
-      const absPath = path.join(REPO_ROOT, relPath);
-      await mkdir(path.dirname(absPath), { recursive: true });
-      await writeFile(absPath, code, "utf-8");
+      const fixtureDir = await mkdtemp(
+        path.join(REPO_ROOT, baseDir, ".oxlint-fixture-")
+      );
 
-      return absPath;
+      const filePath = path.join(fixtureDir, fileName);
+      await writeFile(filePath, code, "utf-8");
+
+      return { filePath, fixtureDir };
     }),
-    (absPath) =>
+    ({ filePath }) =>
       Effect.promise(async () => {
         const bin = path.join(REPO_ROOT, "node_modules/.bin/oxlint");
         let stdout = "";
@@ -41,7 +44,7 @@ const lintFixture = (relPath: string, code: string) =>
         try {
           const res = await execFileAsync(
             bin,
-            ["--config", "oxlint.config.ts", "--format=json", absPath],
+            ["--config", "oxlint.config.ts", "--format=json", filePath],
             { cwd: REPO_ROOT, encoding: "utf-8" }
           );
 
@@ -56,24 +59,29 @@ const lintFixture = (relPath: string, code: string) =>
 
         return parsed.diagnostics.map((diag) => diag.code ?? "");
       }),
-    (absPath) =>
-      Effect.promise(() =>
-        rm(path.dirname(absPath), { force: true, recursive: true })
-      )
+    ({ fixtureDir }) =>
+      Effect.promise(() => rm(fixtureDir, { force: true, recursive: true }))
   );
 
 describe("QOP mechanical oxlint rules", () => {
   it("flags React Native falsy &&, raw text, withUniwind builtin, Intl in fn, scroll setState, forbidden imports and HTML elements", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
-        "mobile/src/__oxlint_fixture_bad__/bad.tsx",
+        "mobile/src",
+        "bad.tsx",
         `import { useState } from "react";
 import { ScrollView, TouchableOpacity, View } from "react-native";
 import { withUniwind } from "uniwind";
 
 const BadView = withUniwind(View);
 
-export const Bad = ({ count, ts }: { count: number; ts: number }) => {
+export const Bad = ({
+  hasUnreadCount,
+  ts,
+}: {
+  hasUnreadCount: number;
+  ts: number;
+}) => {
   const [, setY] = useState(0);
   const fmt = new Intl.DateTimeFormat("en-US");
 
@@ -85,7 +93,7 @@ export const Bad = ({ count, ts }: { count: number; ts: number }) => {
     >
       <BadView>
         <View>raw text</View>
-        {count && <TouchableOpacity />}
+        {hasUnreadCount && <TouchableOpacity />}
         <div>{fmt.format(ts)}</div>
       </BadView>
     </ScrollView>
@@ -122,28 +130,34 @@ export const Bad = ({ count, ts }: { count: number; ts: number }) => {
     );
   });
 
-  it("allows clean React Native idioms with zero false positives", async () => {
+  it("allows clean React Native idioms including plain booleans and useMemo Intl", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
-        "mobile/src/__oxlint_fixture_good__/good.tsx",
-        `import { Pressable, Text, View } from "react-native";
-
-const fmt = new Intl.DateTimeFormat("en-US");
+        "mobile/src",
+        "good.tsx",
+        `import { useMemo } from "react";
+import { Pressable, Text, View } from "react-native";
 
 export const Good = ({
   count,
-  isPinned,
+  disabled,
+  locale,
   timestamp,
 }: {
   count: number;
-  isPinned: boolean;
+  disabled: boolean;
+  locale: string;
   timestamp: number;
-}) => (
-  <View>
-    {count > 0 ? <Text>{fmt.format(timestamp)}</Text> : null}
-    {isPinned && <Pressable />}
-  </View>
-);
+}) => {
+  const fmt = useMemo(() => new Intl.DateTimeFormat(locale), [locale]);
+
+  return (
+    <View>
+      {count > 0 ? <Text>{fmt.format(timestamp)}</Text> : null}
+      {disabled && <Pressable />}
+    </View>
+  );
+};
 `
       )
     );
@@ -154,7 +168,8 @@ export const Good = ({
   it("forbids RN/Expo and Node built-in imports in @qop/protocol", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
-        "packages/protocol/src/__oxlint_fixture_proto__/bad.ts",
+        "packages/protocol/src",
+        "bad.ts",
         `import fs from "node:fs";
 import { View } from "react-native";
 
@@ -170,28 +185,44 @@ export const bad = [fs, View];
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
 
-  it("flags untransacted SQLite migrations, unguarded accessibility actions, and bare void haptics", async () => {
+  it("flags split-commit migrations, comment-only or named unguarded a11y handlers, and bare/void haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
-        "mobile/src/__oxlint_fixture_ablation__/bad.tsx",
+        "mobile/src",
+        "bad-ablation.tsx",
         `import * as Haptics from "expo-haptics";
 import { Pressable } from "react-native";
 
-export const migrate = async (db: { execAsync: (sql: string) => Promise<void> }) => {
+export const migrate = async (db: {
+  execAsync: (sql: string) => Promise<void>;
+}) => {
   await db.execAsync(\`
+    BEGIN;
     ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    COMMIT;
     PRAGMA user_version = 7;
   \`);
 };
 
-export const Row = ({ onToggle }: { onToggle: () => void }) => (
-  <Pressable
-    onAccessibilityAction={() => {
-      void Haptics.selectionAsync();
-      onToggle();
-    }}
-  />
-);
+export const Row = ({ onToggle }: { onToggle: () => void }) => {
+  const handleNamed = () => {
+    Haptics.selectionAsync();
+    onToggle();
+  };
+
+  return (
+    <>
+      <Pressable
+        onAccessibilityAction={(event) => {
+          // actionName comment does not count as an AST check
+          void Haptics.selectionAsync();
+          onToggle();
+        }}
+      />
+      <Pressable onAccessibilityAction={handleNamed} />
+    </>
+  );
+};
 `
       )
     );
@@ -200,44 +231,64 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => (
       codes.includes("qop(no-untransacted-migration)"),
       `got: ${codes.join(",")}`
     );
-    assert.ok(
-      codes.includes("qop(require-accessibility-action-name)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(require-accessibility-action-name)")
+        .length,
+      2,
       `got: ${codes.join(",")}`
     );
-    assert.ok(
-      codes.includes("qop(no-unhandled-haptics)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(no-unhandled-haptics)").length,
+      2,
       `got: ${codes.join(",")}`
     );
   });
 
-  it("allows transacted migrations, actionName-checked handlers, and caught haptics", async () => {
+  it("allows BEGIN..COMMIT and withExclusiveTransactionAsync migrations, AST-checked a11y handlers, and caught haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
-        "mobile/src/__oxlint_fixture_ablation_good__/good.tsx",
+        "mobile/src",
+        "good-ablation.tsx",
         `import * as Haptics from "expo-haptics";
 import { Pressable } from "react-native";
 
-export const migrate = async (db: { execAsync: (sql: string) => Promise<void> }) => {
+interface SqliteDb {
+  readonly execAsync: (sql: string) => Promise<void>;
+  readonly withExclusiveTransactionAsync: (
+    fn: (txn: { readonly execAsync: (sql: string) => Promise<void> }) => Promise<void>
+  ) => Promise<void>;
+}
+
+export const migrate = async (db: SqliteDb) => {
   await db.execAsync(\`
     BEGIN;
     ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
     PRAGMA user_version = 7;
     COMMIT;
   \`);
+
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    await txn.execAsync(\`
+      ALTER TABLE contacts ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 8;
+    \`);
+  });
 };
 
-export const Row = ({ onToggle }: { onToggle: () => void }) => (
-  <Pressable
-    onAccessibilityAction={(event) => {
-      if (event.nativeEvent.actionName === "pin") {
-        void Haptics.selectionAsync().catch(() => {
-          // Best-effort haptics.
-        });
-        onToggle();
-      }
-    }}
-  />
-);
+export const Row = ({ onToggle }: { onToggle: () => void }) => {
+  const handleNamed = (event: {
+    readonly nativeEvent: { readonly actionName: string };
+  }) => {
+    if (event.nativeEvent.actionName === "pin") {
+      void Haptics.selectionAsync().catch(() => {
+        // Best-effort haptics.
+      });
+      onToggle();
+    }
+  };
+
+  return <Pressable onAccessibilityAction={handleNamed} />;
+};
 `
       )
     );

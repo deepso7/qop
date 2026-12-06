@@ -1,25 +1,59 @@
 import { defineRule } from "@oxlint/plugins";
+import type { ESTree } from "@oxlint/plugins";
 
-/** Hoist `new Intl.*` formatters to module scope so renders and list items do not re-allocate ICU instances. */
+const isInsideUseMemoCallback = (node: ESTree.Node): boolean => {
+  const { parent } = node;
+
+  if (
+    !parent ||
+    parent.type !== "CallExpression" ||
+    parent.arguments[0] !== node
+  ) {
+    return false;
+  }
+
+  if (parent.callee.type === "Identifier") {
+    return parent.callee.name === "useMemo";
+  }
+
+  return (
+    parent.callee.type === "MemberExpression" &&
+    !parent.callee.computed &&
+    parent.callee.property.type === "Identifier" &&
+    parent.callee.property.name === "useMemo"
+  );
+};
+
+/** Hoist `new Intl.*` formatters to module scope (or memoize with `useMemo` when locale is dynamic). */
 export const noIntlInFunctionRule = defineRule({
   meta: {
     docs: {
-      description: "Disallow constructing `new Intl.*` inside function bodies.",
+      description:
+        "Disallow unmemoized `new Intl.*` constructions inside function bodies.",
     },
     messages: {
       hoistIntl:
-        "Hoist `new Intl.{{ctor}}` to module scope instead of constructing it inside a function or component.",
+        "Hoist `new Intl.{{ctor}}` to module scope (or wrap dynamic-locale instances in `useMemo`) instead of constructing it on every call.",
     },
     type: "suggestion",
   },
   create(context) {
     let functionDepth = 0;
+    let memoDepth = 0;
 
-    const enter = () => {
+    const enter = (node: ESTree.Node) => {
       functionDepth += 1;
+
+      if (isInsideUseMemoCallback(node)) {
+        memoDepth += 1;
+      }
     };
 
-    const exit = () => {
+    const exit = (node: ESTree.Node) => {
+      if (isInsideUseMemoCallback(node)) {
+        memoDepth -= 1;
+      }
+
       functionDepth -= 1;
     };
 
@@ -31,7 +65,7 @@ export const noIntlInFunctionRule = defineRule({
       FunctionExpression: enter,
       "FunctionExpression:exit": exit,
       NewExpression(node) {
-        if (functionDepth === 0) {
+        if (functionDepth === 0 || memoDepth > 0) {
           return;
         }
 

@@ -14,7 +14,7 @@ pub struct Model {
     pub phase: Phase,
 }
 
-/// The device's place in the linking state machine (`docs/research/desktop-app-plan.md`).
+/// The device's place in the linking state machine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     /// Opening the store and keychain; nothing to act on yet.

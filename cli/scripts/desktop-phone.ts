@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Plays the approving phone in desktop linking e2e runs, against a local chain and API
- * (`docs/testing/desktop-linking-e2e.md`). Never point it at a real deployment: it registers
+ * Plays the approving phone in desktop linking e2e runs, against a local chain and API.
+ * Never point it at a real deployment: it registers
  * throwaway accounts with the registration signer's key.
  *
  *   node scripts/desktop-phone.ts register <handle>     register an account whose one device is "the phone"

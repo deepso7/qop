@@ -20,10 +20,12 @@ interface DocViolation {
   readonly message: string;
 }
 
-const isAgentDocPath = (relPath: string): boolean =>
+const isCheckedDocPath = (relPath: string): boolean =>
   relPath === "AGENTS.md" ||
   relPath === "CLAUDE.md" ||
   relPath === "CONTEXT.md" ||
+  relPath === "README.md" ||
+  relPath.endsWith("/README.md") ||
   relPath.startsWith(".cursor/") ||
   relPath.startsWith("docs/");
 
@@ -46,7 +48,12 @@ const listTrackedDocs = Effect.tryPromise({
     return stdout
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && isAgentDocPath(line));
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          !line.startsWith("contracts/lib/") &&
+          isCheckedDocPath(line)
+      );
   },
 });
 
@@ -100,7 +107,6 @@ const NON_SCRIPT_PNPM_VERBS = new Set([
   "install",
   "remove",
   "run",
-  "test",
   "up",
   "update",
 ]);

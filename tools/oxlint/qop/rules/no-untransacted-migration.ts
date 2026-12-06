@@ -1,13 +1,19 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const USER_VERSION_RE = /PRAGMA\s+user_version\s*=\s*(?<ver>\d+)/iu;
+const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
 
-const HAS_BEGIN_RE = /\bBEGIN\b/iu;
+const BEGIN_RE =
+  /\bBEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\b/iu;
 
-const HAS_COMMIT_RE = /\bCOMMIT\b/iu;
+const COMMIT_RE = /\bCOMMIT(?:\s+TRANSACTION)?\b/iu;
+
+const TXN_WRAPPER_METHODS = new Set([
+  "withExclusiveTransactionAsync",
+  "withTransactionAsync",
+]);
 
 const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   if (!node) {
@@ -27,27 +33,136 @@ const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   return null;
 };
 
-/** Require SQLite schema migrations (`user_version >= 6`) with DDL to run inside `BEGIN ... COMMIT`. */
+const isDdlAndVersionInsideSameTransaction = (sql: string): boolean => {
+  const statements = sql
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  let inTxn = false;
+  let sawDdlInTxn = false;
+  let sawVersionInTxn = false;
+  let sawDdlOutside = false;
+  let sawVersionOutside = false;
+
+  for (const stmt of statements) {
+    if (BEGIN_RE.test(stmt)) {
+      inTxn = true;
+      sawDdlInTxn = false;
+      sawVersionInTxn = false;
+      continue;
+    }
+
+    if (COMMIT_RE.test(stmt)) {
+      if (sawDdlInTxn && sawVersionInTxn) {
+        inTxn = false;
+        continue;
+      }
+
+      if (sawDdlInTxn) {
+        sawDdlOutside = true;
+      }
+
+      if (sawVersionInTxn) {
+        sawVersionOutside = true;
+      }
+
+      inTxn = false;
+      continue;
+    }
+
+    const isDdl = DDL_RE.test(stmt);
+    const isVersion = USER_VERSION_RE.test(stmt);
+
+    if (inTxn) {
+      if (isDdl) {
+        sawDdlInTxn = true;
+      }
+
+      if (isVersion) {
+        sawVersionInTxn = true;
+      }
+    } else {
+      if (isDdl) {
+        sawDdlOutside = true;
+      }
+
+      if (isVersion) {
+        sawVersionOutside = true;
+      }
+    }
+  }
+
+  if (inTxn && (sawDdlInTxn || sawVersionInTxn)) {
+    return false;
+  }
+
+  return !sawDdlOutside && !sawVersionOutside;
+};
+
+const getTxnParamName = (node: ESTree.CallExpression): string | null => {
+  if (
+    node.callee.type !== "MemberExpression" ||
+    node.callee.computed ||
+    node.callee.property.type !== "Identifier" ||
+    !TXN_WRAPPER_METHODS.has(node.callee.property.name)
+  ) {
+    return null;
+  }
+
+  const [callback] = node.arguments;
+
+  if (
+    !callback ||
+    (callback.type !== "ArrowFunctionExpression" &&
+      callback.type !== "FunctionExpression")
+  ) {
+    return null;
+  }
+
+  const [param] = callback.params;
+
+  return param?.type === "Identifier" ? param.name : null;
+};
+
+/** Require SQLite schema migrations (`user_version >= 6`) with DDL to run inside one transaction. */
 export const noUntransactedMigrationRule = defineRule({
   meta: {
     docs: {
       description:
-        "Require SQLite schema migrations (user_version >= 6) passed to execAsync to wrap DDL and PRAGMA user_version inside BEGIN ... COMMIT.",
+        "Require SQLite schema migrations (user_version >= 6) passed to execAsync to wrap DDL and PRAGMA user_version inside the same BEGIN ... COMMIT transaction or a transaction callback handle.",
     },
     messages: {
       untransacted:
-        "Wrap schema migration `PRAGMA user_version = {{version}}` and its DDL in `BEGIN; ... COMMIT;` with rollback so an interrupted upgrade cannot leave a half-applied schema.",
+        "Wrap schema migration `PRAGMA user_version = {{version}}` and its DDL inside the same `BEGIN; ... COMMIT;` transaction (or execute via a transaction callback handle).",
     },
     type: "problem",
   },
   create(context) {
+    const activeTxnHandles: string[] = [];
+
     return {
       CallExpression(node) {
+        const txnParam = getTxnParamName(node);
+
+        if (txnParam) {
+          activeTxnHandles.push(txnParam);
+
+          return;
+        }
+
         if (
           node.callee.type !== "MemberExpression" ||
           node.callee.computed ||
           node.callee.property.type !== "Identifier" ||
           node.callee.property.name !== "execAsync"
+        ) {
+          return;
+        }
+
+        if (
+          node.callee.object.type === "Identifier" &&
+          activeTxnHandles.includes(node.callee.object.name)
         ) {
           return;
         }
@@ -71,7 +186,7 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
-        if (HAS_BEGIN_RE.test(sql) && HAS_COMMIT_RE.test(sql)) {
+        if (isDdlAndVersionInsideSameTransaction(sql)) {
           return;
         }
 
@@ -80,6 +195,11 @@ export const noUntransactedMigrationRule = defineRule({
           messageId: "untransacted",
           node: arg ?? node,
         });
+      },
+      "CallExpression:exit"(node) {
+        if (getTxnParamName(node)) {
+          activeTxnHandles.pop();
+        }
       },
     };
   },

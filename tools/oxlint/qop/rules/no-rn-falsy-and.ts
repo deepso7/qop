@@ -1,86 +1,69 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const BOOLEAN_PREFIX =
-  /^(?:is|has|can|should|show|did|was|are|were|allow|enable)[A-Z]/u;
+const LEAKY_PROP_NAMES = new Set(["count", "index", "length", "size", "total"]);
 
-const BOOLEAN_METHODS = new Set([
-  "endsWith",
-  "every",
-  "has",
-  "includes",
-  "some",
-  "startsWith",
-  "test",
+const LEAKY_SUFFIX_RE =
+  /(?:Count|Index|Label|Length|Message|Name|Size|Text|Title|Total)$/u;
+
+const LEAKY_IDENT_EXACT = new Set([
+  "count",
+  "index",
+  "label",
+  "length",
+  "message",
+  "name",
+  "size",
+  "text",
+  "title",
+  "total",
 ]);
 
-const COMPARISON_OPS = new Set([
-  "!=",
-  "!==",
-  "<",
-  "<=",
-  "==",
-  "===",
-  ">",
-  ">=",
-  "in",
-  "instanceof",
-]);
+const ARITHMETIC_OPS = new Set(["%", "*", "+", "-", "/"]);
 
 const isJsxNode = (node: ESTree.Node): boolean =>
   node.type === "JSXElement" || node.type === "JSXFragment";
 
-const isBooleanCall = (node: ESTree.CallExpression): boolean => {
-  if (node.callee.type === "Identifier") {
-    return node.callee.name === "Boolean";
-  }
+const isLeakyName = (name: string): boolean =>
+  LEAKY_IDENT_EXACT.has(name) || LEAKY_SUFFIX_RE.test(name);
 
-  if (
-    node.callee.type !== "MemberExpression" ||
-    node.callee.computed ||
-    node.callee.property.type !== "Identifier"
-  ) {
-    return false;
-  }
-
-  if (
-    node.callee.object.type === "Identifier" &&
-    node.callee.object.name === "Array" &&
-    node.callee.property.name === "isArray"
-  ) {
-    return true;
-  }
-
-  return BOOLEAN_METHODS.has(node.callee.property.name);
-};
-
-const isProbablyBoolean = (node: ESTree.Expression): boolean => {
+/**
+ * Without TS type information, flag operands that syntactically indicate a
+ * number or string (which can leak `0` or `""` outside `<Text>` in React Native)
+ * without producing false positives on plain booleans like `disabled` or `pinned`.
+ */
+const mayLeakPrimitive = (node: ESTree.Expression): boolean => {
   if (node.type === "Literal") {
-    return node.value === true || node.value === false;
-  }
-
-  if (node.type === "UnaryExpression") {
-    return node.operator === "!";
-  }
-
-  if (node.type === "BinaryExpression") {
-    return COMPARISON_OPS.has(node.operator);
-  }
-
-  if (node.type === "LogicalExpression") {
     return (
-      (node.operator === "&&" || node.operator === "||") &&
-      isProbablyBoolean(node.left) &&
-      isProbablyBoolean(node.right)
+      node.value !== true &&
+      node.value !== false &&
+      node.value !== null &&
+      !(node.value instanceof RegExp)
     );
   }
 
-  if (node.type === "CallExpression") {
-    return isBooleanCall(node);
+  if (node.type === "TemplateLiteral") {
+    return true;
+  }
+
+  if (node.type === "BinaryExpression") {
+    return ARITHMETIC_OPS.has(node.operator);
+  }
+
+  if (node.type === "LogicalExpression") {
+    if (
+      node.operator === "&&" ||
+      node.operator === "||" ||
+      node.operator === "??"
+    ) {
+      return mayLeakPrimitive(node.left) || mayLeakPrimitive(node.right);
+    }
+
+    return false;
   }
 
   if (node.type === "Identifier") {
-    return BOOLEAN_PREFIX.test(node.name);
+    return isLeakyName(node.name);
   }
 
   if (
@@ -88,22 +71,29 @@ const isProbablyBoolean = (node: ESTree.Expression): boolean => {
     !node.computed &&
     node.property.type === "Identifier"
   ) {
-    return BOOLEAN_PREFIX.test(node.property.name);
+    return (
+      LEAKY_PROP_NAMES.has(node.property.name) ||
+      isLeakyName(node.property.name)
+    );
+  }
+
+  if (node.type === "CallExpression" && node.callee.type === "Identifier") {
+    return node.callee.name === "Number" || node.callee.name === "String";
   }
 
   return false;
 };
 
-/** Reject `{value && <JSX/>}` in React Native when `value` could be `""` or `0` (crashes outside `<Text>`). */
+/** Reject `{expr && <JSX/>}` in React Native when `expr` can evaluate to `0` or `""`. */
 export const noRnFalsyAndRule = defineRule({
   meta: {
     docs: {
       description:
-        "Disallow non-boolean left operands in JSX `&&` expressions in React Native.",
+        "Disallow number- or string-shaped left operands in JSX `&&` expressions in React Native.",
     },
     messages: {
       leakedFalsy:
-        'Coerce the left operand to boolean or use a ternary (`cond ? <View /> : null`) so `0` or `""` cannot leak into React Native outside `<Text>`.',
+        'Use a boolean comparison or ternary (`cond ? <View /> : null`) so `0` or `""` cannot leak into React Native outside `<Text>`.',
     },
     type: "problem",
   },
@@ -123,7 +113,7 @@ export const noRnFalsyAndRule = defineRule({
           return;
         }
 
-        if (!isJsxNode(expr.right) || isProbablyBoolean(expr.left)) {
+        if (!isJsxNode(expr.right) || !mayLeakPrimitive(expr.left)) {
           return;
         }
 

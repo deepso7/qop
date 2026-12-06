@@ -8,22 +8,39 @@ const isCatchCall = (node: ESTree.Expression): boolean =>
   node.callee.property.type === "Identifier" &&
   node.callee.property.name === "catch";
 
-/** Reject discarding `expo-haptics` promises with `void` without handling rejection (use `@/lib/haptics` or `.catch`). */
+/** Reject discarding `expo-haptics` promises without handling rejection (with or without `void`). */
 export const noUnhandledHapticsRule = defineRule({
   meta: {
     docs: {
       description:
-        "Disallow discarding expo-haptics promises with `void` without handling rejections.",
+        "Disallow discarding expo-haptics promises without handling rejections.",
     },
     messages: {
       unhandledHaptics:
-        "Do not discard `expo-haptics` promises with bare `void`; use `@/lib/haptics` or attach `.catch(...)` so unsupported devices do not emit unhandled rejections.",
+        "Do not discard `expo-haptics` promises without handling rejection; use `@/lib/haptics` or attach `.catch(...)` so unsupported devices do not emit unhandled rejections.",
     },
     type: "problem",
   },
   create(context) {
     const hapticNamespaces = new Set<string>();
     const hapticFunctions = new Set<string>();
+
+    const isUnhandledHapticCall = (expr: ESTree.Expression): boolean => {
+      if (isCatchCall(expr) || expr.type !== "CallExpression") {
+        return false;
+      }
+
+      const isDirectHaptic =
+        expr.callee.type === "Identifier" &&
+        hapticFunctions.has(expr.callee.name);
+
+      const isNamespaceHaptic =
+        expr.callee.type === "MemberExpression" &&
+        expr.callee.object.type === "Identifier" &&
+        hapticNamespaces.has(expr.callee.object.name);
+
+      return isDirectHaptic || isNamespaceHaptic;
+    };
 
     return {
       ImportDeclaration(node) {
@@ -45,30 +62,26 @@ export const noUnhandledHapticsRule = defineRule({
           }
         }
       },
-      UnaryExpression(node) {
-        if (node.operator !== "void") {
-          return;
-        }
+      ExpressionStatement(node) {
+        const expr = node.expression;
 
-        const arg = node.argument;
-
-        if (isCatchCall(arg) || arg.type !== "CallExpression") {
-          return;
-        }
-
-        const isDirectHaptic =
-          arg.callee.type === "Identifier" &&
-          hapticFunctions.has(arg.callee.name);
-
-        const isNamespaceHaptic =
-          arg.callee.type === "MemberExpression" &&
-          arg.callee.object.type === "Identifier" &&
-          hapticNamespaces.has(arg.callee.object.name);
-
-        if (isDirectHaptic || isNamespaceHaptic) {
+        if (
+          expr.type === "UnaryExpression" &&
+          expr.operator === "void" &&
+          isUnhandledHapticCall(expr.argument)
+        ) {
           context.report({
             messageId: "unhandledHaptics",
-            node,
+            node: expr,
+          });
+
+          return;
+        }
+
+        if (isUnhandledHapticCall(expr)) {
+          context.report({
+            messageId: "unhandledHaptics",
+            node: expr,
           });
         }
       },
