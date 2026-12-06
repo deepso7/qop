@@ -12,8 +12,7 @@
 //! | `QOP_MAILBOX_ADDRS` | Comma-separated mailbox peer addresses | none: direct only |
 //! | `QOP_LISTEN_ADDRS` | Comma-separated listen multiaddrs | dual-stack QUIC, ephemeral ports |
 //!
-//! Public endpoints only; nothing here is secret. Production values are not baked in yet: they
-//! are unconfirmed (`docs/research/desktop-app-plan.md`, Risks).
+//! Public endpoints only; nothing here is secret. Production defaults are not baked in yet.
 
 use std::fmt;
 

@@ -1,6 +1,6 @@
 import * as SplashScreen from "expo-splash-screen";
-import { useState } from "react";
-import { Dimensions, View } from "react-native";
+import { useMemo, useState } from "react";
+import { useWindowDimensions, View } from "react-native";
 import Animated, { Easing, Keyframe } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 
@@ -9,7 +9,6 @@ import { QopMark } from "@/components/brand-mark";
 import { Image } from "@/components/ui/image";
 import { useTheme } from "@/constants/theme";
 
-const INITIAL_SCALE_FACTOR = Dimensions.get("screen").height / 90;
 const DURATION = 600;
 
 export const AnimatedSplashOverlay = () => {
@@ -74,16 +73,6 @@ export const AnimatedSplashOverlay = () => {
   );
 };
 
-const keyframe = new Keyframe({
-  0: {
-    transform: [{ scale: INITIAL_SCALE_FACTOR }],
-  },
-  100: {
-    easing: Easing.elastic(0.7),
-    transform: [{ scale: 1 }],
-  },
-});
-
 const logoKeyframe = new Keyframe({
   0: {
     opacity: 0,
@@ -103,6 +92,21 @@ const logoKeyframe = new Keyframe({
 
 export const AnimatedIcon = () => {
   const colors = useTheme();
+  const { height } = useWindowDimensions();
+
+  const keyframe = useMemo(
+    () =>
+      new Keyframe({
+        0: {
+          transform: [{ scale: height / 90 }],
+        },
+        100: {
+          easing: Easing.elastic(0.7),
+          transform: [{ scale: 1 }],
+        },
+      }),
+    [height]
+  );
 
   return (
     <View className="size-32 items-center justify-center">

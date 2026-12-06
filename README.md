@@ -23,17 +23,19 @@ Messages travel peer to peer. Identity lives on chain. A small API sponsors invi
 | `contracts/` | Foundry | `QOPIdentityRegistry` and its protocol tests |
 | `api/` | `@qop/api` | Registration and device-action relay service (Effect, Postgres, viem) |
 | `cli/` | `@qop/cli` | Phone-approved device linking and diagnostic chat |
+| `desktop/` | Rust (`qop-desktop`) | Native desktop messaging client |
+| `mailbox/` | `@qop/mailbox` | Self-hostable encrypted offline delivery mailbox and push wake server |
 | `mobile/` | `mobile` | Expo app (Expo Router, minip2p, Effect) |
 | `packages/identity/` | `@qop/identity` | Identity primitives shared by the API, CLI, and app |
-| `packages/protocol/` | `@qop/protocol` | Pairing, registry reads, and live-session authorization |
+| `packages/protocol/` | `@qop/protocol` | Pairing, chat envelopes, mailbox client, sync, and live-session authorization |
 | `web/` | `@qop/web` | The qop.sh site and docs (Blume) |
 
-Each package has its own README with details on configuration and operation.
+Most packages include their own README with configuration and operation details.
 
 ## Prerequisites
 
-- Node.js 22.19 or later in the 22.x line, or Node.js 24 or newer
-- pnpm
+- Node.js 24.22.1 (enforced via `engines.node` and `engineStrict`)
+- pnpm 12.15.0
 - [Foundry](https://getfoundry.sh) for the contracts
 - Postgres for the API
 - Xcode or Android Studio for a mobile development build. Expo Go cannot load minip2p's native module.
@@ -115,4 +117,4 @@ pnpm check:contracts  # forge fmt, lint, and tests
 pnpm fix              # apply lint and format fixes
 ```
 
-Automated tests cover the identity library, the API, the SQL and store lifecycle in the app, and the contract. They do not exercise the native P2P transport, which needs two development builds.
+Automated tests cover `@qop/identity`, `@qop/protocol`, `@qop/api`, `@qop/cli`, `@qop/mailbox`, the mobile SQL/store/session lifecycle, the custom lint rules, and the Solidity contract. They do not exercise the native mobile P2P transport, which needs two development builds.
