@@ -9,7 +9,12 @@ type ExprKind =
   | "unknown"
   | { readonly props: ReadonlyMap<string, ExprKind> };
 
-type TypeMap = Map<string, ESTree.TypeNode | ESTree.TSInterfaceBody>;
+interface ScopedTypeEntry {
+  readonly node: ESTree.TypeNode | ESTree.TSInterfaceBody;
+  readonly scopes: TypeScopes;
+}
+
+type TypeMap = Map<string, ScopedTypeEntry>;
 
 type TypeScopes = readonly TypeMap[];
 
@@ -75,7 +80,7 @@ const readStaticKey = (key: ESTree.Node, computed: boolean): string | null => {
 const lookupType = (
   name: string,
   typeScopes: TypeScopes
-): ESTree.TypeNode | ESTree.TSInterfaceBody | undefined => {
+): ScopedTypeEntry | undefined => {
   for (let i = typeScopes.length - 1; i >= 0; i -= 1) {
     const found = typeScopes[i]?.get(name);
 
@@ -144,11 +149,11 @@ const resolveTypeReference = (
   const nextSeen = new Set(seen);
   nextSeen.add(name);
 
-  if (target.type === "TSInterfaceBody") {
-    return resolveMembersToKind(target.body, typeScopes, nextSeen);
+  if (target.node.type === "TSInterfaceBody") {
+    return resolveMembersToKind(target.node.body, target.scopes, nextSeen);
   }
 
-  return resolveTypeNode(target, typeScopes, nextSeen);
+  return resolveTypeNode(target.node, target.scopes, nextSeen);
 };
 
 const resolveUnionType = (
@@ -259,7 +264,10 @@ const resolveTypeNode = (
     return "array-or-string";
   }
 
-  if (node.type === "TSParenthesizedType" || node.type === "TSTypeOperator") {
+  if (
+    node.type === "TSParenthesizedType" ||
+    (node.type === "TSTypeOperator" && node.operator === "readonly")
+  ) {
     return resolveTypeNode(node.typeAnnotation, typeScopes, seen);
   }
 
@@ -582,7 +590,8 @@ const bindPattern = (
 
 const registerTypeDeclaration = (
   stmt: ESTree.Statement | ESTree.ModuleDeclaration,
-  typeMap: TypeMap
+  typeMap: TypeMap,
+  declScopes: TypeScopes
 ): void => {
   const decl =
     stmt.type === "ExportNamedDeclaration" && stmt.declaration
@@ -590,9 +599,12 @@ const registerTypeDeclaration = (
       : stmt;
 
   if (decl.type === "TSInterfaceDeclaration") {
-    typeMap.set(decl.id.name, decl.body);
+    typeMap.set(decl.id.name, { node: decl.body, scopes: declScopes });
   } else if (decl.type === "TSTypeAliasDeclaration") {
-    typeMap.set(decl.id.name, decl.typeAnnotation);
+    typeMap.set(decl.id.name, {
+      node: decl.typeAnnotation,
+      scopes: declScopes,
+    });
   }
 };
 
@@ -618,14 +630,16 @@ export const noRnFalsyAndRule = defineRule({
     ) => {
       const typeMap: TypeMap = new Map();
 
-      if (stmts) {
-        for (const stmt of stmts) {
-          registerTypeDeclaration(stmt, typeMap);
-        }
-      }
-
       typeScopes.push(typeMap);
       scopes.push(new Map());
+
+      if (stmts) {
+        const snapshot = [...typeScopes];
+
+        for (const stmt of stmts) {
+          registerTypeDeclaration(stmt, typeMap, snapshot);
+        }
+      }
     };
 
     const popScope = () => {
@@ -656,20 +670,40 @@ export const noRnFalsyAndRule = defineRule({
           return;
         }
 
+        const snapshot = [...typeScopes];
+
         for (const stmt of node.body) {
-          registerTypeDeclaration(stmt, rootTypes);
+          registerTypeDeclaration(stmt, rootTypes, snapshot);
         }
       },
       TSInterfaceDeclaration(node) {
-        typeScopes.at(-1)?.set(node.id.name, node.body);
+        const current = typeScopes.at(-1);
+
+        if (current && !current.has(node.id.name)) {
+          current.set(node.id.name, {
+            node: node.body,
+            scopes: [...typeScopes],
+          });
+        }
       },
       TSTypeAliasDeclaration(node) {
-        typeScopes.at(-1)?.set(node.id.name, node.typeAnnotation);
+        const current = typeScopes.at(-1);
+
+        if (current && !current.has(node.id.name)) {
+          current.set(node.id.name, {
+            node: node.typeAnnotation,
+            scopes: [...typeScopes],
+          });
+        }
       },
       BlockStatement(node) {
         pushScope(node.body);
       },
       "BlockStatement:exit": popScope,
+      TSModuleBlock(node) {
+        pushScope(node.body);
+      },
+      "TSModuleBlock:exit": popScope,
       ArrowFunctionExpression: enterFn,
       "ArrowFunctionExpression:exit": popScope,
       FunctionDeclaration: enterFn,

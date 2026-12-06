@@ -105,11 +105,11 @@ const sanitizeSql = (sql: string): string => {
       const content = unquoteDoubled(sql.slice(i, end), ch);
 
       if (content.toLowerCase() === "user_version") {
-        out += "user_version";
+        out += " user_version ";
       } else if (PURE_DIGITS_RE.test(content)) {
-        out += `"${content}"`;
+        out += ` "${content}" `;
       } else {
-        out += '"_"';
+        out += ' "_" ';
       }
 
       i = end;
@@ -120,7 +120,8 @@ const sanitizeSql = (sql: string): string => {
       const end = scanBracketIdentifier(sql, i);
       const content = sql.slice(i + 1, end - 1);
 
-      out += content.toLowerCase() === "user_version" ? "user_version" : '"_"';
+      out +=
+        content.toLowerCase() === "user_version" ? " user_version " : ' "_" ';
       i = end;
       continue;
     }

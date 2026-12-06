@@ -15,6 +15,7 @@ interface ScopeFrame {
 }
 
 const RUNTIME_TS_NODE_TYPES = new Set([
+  "TSEnumBody",
   "TSEnumDeclaration",
   "TSEnumMember",
   "TSExportAssignment",
@@ -320,6 +321,14 @@ export const requireAccessibilityActionNameRule = defineRule({
       ImportSpecifier(node) {
         recordLocal(node.local.name, "shadowed");
       },
+      StaticBlock() {
+        pushScope(true);
+      },
+      "StaticBlock:exit": popScope,
+      TSModuleBlock() {
+        pushScope(true);
+      },
+      "TSModuleBlock:exit": popScope,
       VariableDeclarator(node) {
         const isVar =
           node.parent?.type === "VariableDeclaration" &&
@@ -327,6 +336,15 @@ export const requireAccessibilityActionNameRule = defineRule({
 
         if (node.id.type === "Identifier") {
           const fn = unwrapCallback(node.init ?? null);
+
+          if (
+            isVar &&
+            !node.init &&
+            findTargetScope(true)?.locals.has(node.id.name)
+          ) {
+            return;
+          }
+
           recordLocal(node.id.name, fn ?? "shadowed", isVar);
 
           return;
