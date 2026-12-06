@@ -62,26 +62,19 @@ export const noUnhandledHapticsRule = defineRule({
           }
         }
       },
-      ExpressionStatement(node) {
-        const expr = node.expression;
-
-        if (
-          expr.type === "UnaryExpression" &&
-          expr.operator === "void" &&
-          isUnhandledHapticCall(expr.argument)
-        ) {
+      UnaryExpression(node) {
+        if (node.operator === "void" && isUnhandledHapticCall(node.argument)) {
           context.report({
             messageId: "unhandledHaptics",
-            node: expr,
+            node,
           });
-
-          return;
         }
-
-        if (isUnhandledHapticCall(expr)) {
+      },
+      ExpressionStatement(node) {
+        if (isUnhandledHapticCall(node.expression)) {
           context.report({
             messageId: "unhandledHaptics",
-            node: expr,
+            node: node.expression,
           });
         }
       },

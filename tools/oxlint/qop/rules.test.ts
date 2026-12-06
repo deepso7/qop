@@ -64,26 +64,27 @@ const lintFixture = (baseDir: string, fileName: string, code: string) =>
   );
 
 describe("QOP mechanical oxlint rules", () => {
-  it("flags React Native falsy &&, raw text, withUniwind builtin, Intl in fn, scroll setState, forbidden imports and HTML elements", async () => {
+  it("flags React Native falsy &&, raw text, withUniwind builtin, Intl in fn/factory, scroll setState, forbidden imports and HTML elements", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
         "bad.tsx",
-        `import { useState } from "react";
+        `import { useMemo, useState } from "react";
 import { ScrollView, TouchableOpacity, View } from "react-native";
 import { withUniwind } from "uniwind";
 
 const BadView = withUniwind(View);
 
 export const Bad = ({
-  hasUnreadCount,
+  items,
   ts,
 }: {
-  hasUnreadCount: number;
+  items: readonly string[];
   ts: number;
 }) => {
   const [, setY] = useState(0);
   const fmt = new Intl.DateTimeFormat("en-US");
+  const makeFmt = useMemo(() => () => new Intl.DateTimeFormat("en-US"), []);
 
   return (
     <ScrollView
@@ -93,8 +94,8 @@ export const Bad = ({
     >
       <BadView>
         <View>raw text</View>
-        {hasUnreadCount && <TouchableOpacity />}
-        <div>{fmt.format(ts)}</div>
+        {items.length && <TouchableOpacity />}
+        <div>{fmt.format(ts) + makeFmt().format(ts)}</div>
       </BadView>
     </ScrollView>
   );
@@ -112,8 +113,9 @@ export const Bad = ({
       codes.includes("qop(no-with-uniwind-builtin)"),
       `got: ${codes.join(",")}`
     );
-    assert.ok(
-      codes.includes("qop(no-intl-in-function)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(no-intl-in-function)").length,
+      2,
       `got: ${codes.join(",")}`
     );
     assert.ok(
@@ -130,7 +132,7 @@ export const Bad = ({
     );
   });
 
-  it("allows clean React Native idioms including plain booleans and useMemo Intl", async () => {
+  it("allows clean React Native idioms including plain booleans like showTitle and direct useMemo Intl", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -140,12 +142,12 @@ import { Pressable, Text, View } from "react-native";
 
 export const Good = ({
   count,
-  disabled,
+  showTitle,
   locale,
   timestamp,
 }: {
   count: number;
-  disabled: boolean;
+  showTitle: boolean;
   locale: string;
   timestamp: number;
 }) => {
@@ -154,7 +156,7 @@ export const Good = ({
   return (
     <View>
       {count > 0 ? <Text>{fmt.format(timestamp)}</Text> : null}
-      {disabled && <Pressable />}
+      {showTitle && <Pressable />}
     </View>
   );
 };
@@ -185,7 +187,7 @@ export const bad = [fs, View];
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
 
-  it("flags split-commit migrations, comment-only or named unguarded a11y handlers, and bare/void haptics", async () => {
+  it("flags commented BEGIN/COMMIT migrations, type-only a11y actionName, and bare/expression-bodied void haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -197,29 +199,29 @@ export const migrate = async (db: {
   execAsync: (sql: string) => Promise<void>;
 }) => {
   await db.execAsync(\`
-    BEGIN;
+    -- BEGIN;
     ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
-    COMMIT;
     PRAGMA user_version = 7;
+    -- COMMIT;
   \`);
 };
 
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleNamed = () => {
+  const handleNamed = (event: {
+    readonly nativeEvent: { readonly actionName: string };
+  }) => {
     Haptics.selectionAsync();
-    onToggle();
+    if (event.nativeEvent) {
+      onToggle();
+    }
   };
 
   return (
     <>
       <Pressable
-        onAccessibilityAction={(event) => {
-          // actionName comment does not count as an AST check
-          void Haptics.selectionAsync();
-          onToggle();
-        }}
+        onAccessibilityAction={handleNamed}
+        onPress={() => void Haptics.selectionAsync()}
       />
-      <Pressable onAccessibilityAction={handleNamed} />
     </>
   );
 };
@@ -231,10 +233,8 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
       codes.includes("qop(no-untransacted-migration)"),
       `got: ${codes.join(",")}`
     );
-    assert.equal(
-      codes.filter((c) => c === "qop(require-accessibility-action-name)")
-        .length,
-      2,
+    assert.ok(
+      codes.includes("qop(require-accessibility-action-name)"),
       `got: ${codes.join(",")}`
     );
     assert.equal(
@@ -244,7 +244,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     );
   });
 
-  it("allows BEGIN..COMMIT and withExclusiveTransactionAsync migrations, AST-checked a11y handlers, and caught haptics", async () => {
+  it("allows BEGIN..COMMIT, withTransactionAsync, withExclusiveTransactionAsync, body-checked a11y handlers, and caught haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -257,6 +257,7 @@ interface SqliteDb {
   readonly withExclusiveTransactionAsync: (
     fn: (txn: { readonly execAsync: (sql: string) => Promise<void> }) => Promise<void>
   ) => Promise<void>;
+  readonly withTransactionAsync: (fn: () => Promise<void>) => Promise<void>;
 }
 
 export const migrate = async (db: SqliteDb) => {
@@ -271,6 +272,13 @@ export const migrate = async (db: SqliteDb) => {
     await txn.execAsync(\`
       ALTER TABLE contacts ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
       PRAGMA user_version = 8;
+    \`);
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.execAsync(\`
+      ALTER TABLE contacts ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 9;
     \`);
   });
 };

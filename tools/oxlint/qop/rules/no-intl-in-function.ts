@@ -1,7 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const isInsideUseMemoCallback = (node: ESTree.Node): boolean => {
+const isDirectUseMemoCallback = (node: ESTree.Node): boolean => {
   const { parent } = node;
 
   if (
@@ -24,7 +24,7 @@ const isInsideUseMemoCallback = (node: ESTree.Node): boolean => {
   );
 };
 
-/** Hoist `new Intl.*` formatters to module scope (or memoize with `useMemo` when locale is dynamic). */
+/** Hoist `new Intl.*` formatters to module scope (or directly inside a `useMemo` callback when locale is dynamic). */
 export const noIntlInFunctionRule = defineRule({
   meta: {
     docs: {
@@ -33,28 +33,19 @@ export const noIntlInFunctionRule = defineRule({
     },
     messages: {
       hoistIntl:
-        "Hoist `new Intl.{{ctor}}` to module scope (or wrap dynamic-locale instances in `useMemo`) instead of constructing it on every call.",
+        "Hoist `new Intl.{{ctor}}` to module scope (or construct directly in `useMemo`) instead of constructing it on every call.",
     },
     type: "suggestion",
   },
   create(context) {
-    let functionDepth = 0;
-    let memoDepth = 0;
+    const fnIsMemoStack: boolean[] = [];
 
     const enter = (node: ESTree.Node) => {
-      functionDepth += 1;
-
-      if (isInsideUseMemoCallback(node)) {
-        memoDepth += 1;
-      }
+      fnIsMemoStack.push(isDirectUseMemoCallback(node));
     };
 
-    const exit = (node: ESTree.Node) => {
-      if (isInsideUseMemoCallback(node)) {
-        memoDepth -= 1;
-      }
-
-      functionDepth -= 1;
+    const exit = () => {
+      fnIsMemoStack.pop();
     };
 
     return {
@@ -65,7 +56,7 @@ export const noIntlInFunctionRule = defineRule({
       FunctionExpression: enter,
       "FunctionExpression:exit": exit,
       NewExpression(node) {
-        if (functionDepth === 0 || memoDepth > 0) {
+        if (fnIsMemoStack.length === 0 || fnIsMemoStack.at(-1) === true) {
           return;
         }
 

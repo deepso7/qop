@@ -1,38 +1,20 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const LEAKY_PROP_NAMES = new Set(["count", "index", "length", "size", "total"]);
-
-const LEAKY_SUFFIX_RE =
-  /(?:Count|Index|Label|Length|Message|Name|Size|Text|Title|Total)$/u;
-
-const LEAKY_IDENT_EXACT = new Set([
-  "count",
-  "index",
-  "label",
-  "length",
-  "message",
-  "name",
-  "size",
-  "text",
-  "title",
-  "total",
-]);
+const NUMERIC_PROPS = new Set(["length", "size"]);
 
 const ARITHMETIC_OPS = new Set(["%", "*", "+", "-", "/"]);
 
 const isJsxNode = (node: ESTree.Node): boolean =>
   node.type === "JSXElement" || node.type === "JSXFragment";
 
-const isLeakyName = (name: string): boolean =>
-  LEAKY_IDENT_EXACT.has(name) || LEAKY_SUFFIX_RE.test(name);
-
 /**
- * Without TS type information, flag operands that syntactically indicate a
- * number or string (which can leak `0` or `""` outside `<Text>` in React Native)
- * without producing false positives on plain booleans like `disabled` or `pinned`.
+ * Without TS type information, flag only syntactically provable number/string
+ * operands (`.length`, `.size`, arithmetic, string/number literals, templates,
+ * `Number(...)`/`String(...)`) so plain booleans like `showTitle` never trigger
+ * false positives.
  */
-const mayLeakPrimitive = (node: ESTree.Expression): boolean => {
+const isProvablyPrimitive = (node: ESTree.Expression): boolean => {
   if (node.type === "Literal") {
     return (
       node.value !== true &&
@@ -56,14 +38,10 @@ const mayLeakPrimitive = (node: ESTree.Expression): boolean => {
       node.operator === "||" ||
       node.operator === "??"
     ) {
-      return mayLeakPrimitive(node.left) || mayLeakPrimitive(node.right);
+      return isProvablyPrimitive(node.left) || isProvablyPrimitive(node.right);
     }
 
     return false;
-  }
-
-  if (node.type === "Identifier") {
-    return isLeakyName(node.name);
   }
 
   if (
@@ -71,10 +49,7 @@ const mayLeakPrimitive = (node: ESTree.Expression): boolean => {
     !node.computed &&
     node.property.type === "Identifier"
   ) {
-    return (
-      LEAKY_PROP_NAMES.has(node.property.name) ||
-      isLeakyName(node.property.name)
-    );
+    return NUMERIC_PROPS.has(node.property.name);
   }
 
   if (node.type === "CallExpression" && node.callee.type === "Identifier") {
@@ -84,12 +59,12 @@ const mayLeakPrimitive = (node: ESTree.Expression): boolean => {
   return false;
 };
 
-/** Reject `{expr && <JSX/>}` in React Native when `expr` can evaluate to `0` or `""`. */
+/** Reject `{expr && <JSX/>}` in React Native when `expr` syntactically evaluates to a number or string. */
 export const noRnFalsyAndRule = defineRule({
   meta: {
     docs: {
       description:
-        "Disallow number- or string-shaped left operands in JSX `&&` expressions in React Native.",
+        "Disallow syntactically numeric or string left operands in JSX `&&` expressions in React Native.",
     },
     messages: {
       leakedFalsy:
@@ -113,7 +88,7 @@ export const noRnFalsyAndRule = defineRule({
           return;
         }
 
-        if (!isJsxNode(expr.right) || !mayLeakPrimitive(expr.left)) {
+        if (!isJsxNode(expr.right) || !isProvablyPrimitive(expr.left)) {
           return;
         }
 

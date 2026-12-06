@@ -1,19 +1,28 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+const SQL_LINE_COMMENT_RE = /--[^\n]*/gu;
+
+const SQL_BLOCK_COMMENT_RE = /\/\*[\s\S]*?\*\//gu;
+
 const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
 
 const BEGIN_RE =
-  /\bBEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\b/iu;
+  /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*$/iu;
 
-const COMMIT_RE = /\bCOMMIT(?:\s+TRANSACTION)?\b/iu;
+const COMMIT_RE = /^\s*COMMIT(?:\s+TRANSACTION)?\s*$/iu;
 
 const TXN_WRAPPER_METHODS = new Set([
   "withExclusiveTransactionAsync",
   "withTransactionAsync",
 ]);
+
+const stripSqlComments = (sql: string): string =>
+  sql
+    .replaceAll(SQL_BLOCK_COMMENT_RE, " ")
+    .replaceAll(SQL_LINE_COMMENT_RE, " ");
 
 const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   if (!node) {
@@ -33,8 +42,8 @@ const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   return null;
 };
 
-const isDdlAndVersionInsideSameTransaction = (sql: string): boolean => {
-  const statements = sql
+const isDdlAndVersionInsideSameTransaction = (rawSql: string): boolean => {
+  const statements = stripSqlComments(rawSql)
     .split(";")
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
@@ -100,7 +109,7 @@ const isDdlAndVersionInsideSameTransaction = (sql: string): boolean => {
   return !sawDdlOutside && !sawVersionOutside;
 };
 
-const getTxnParamName = (node: ESTree.CallExpression): string | null => {
+const getTxnHandleName = (node: ESTree.CallExpression): string | null => {
   if (
     node.callee.type !== "MemberExpression" ||
     node.callee.computed ||
@@ -122,7 +131,18 @@ const getTxnParamName = (node: ESTree.CallExpression): string | null => {
 
   const [param] = callback.params;
 
-  return param?.type === "Identifier" ? param.name : null;
+  if (param?.type === "Identifier") {
+    return param.name;
+  }
+
+  if (
+    callback.params.length === 0 &&
+    node.callee.object.type === "Identifier"
+  ) {
+    return node.callee.object.name;
+  }
+
+  return null;
 };
 
 /** Require SQLite schema migrations (`user_version >= 6`) with DDL to run inside one transaction. */
@@ -143,10 +163,10 @@ export const noUntransactedMigrationRule = defineRule({
 
     return {
       CallExpression(node) {
-        const txnParam = getTxnParamName(node);
+        const txnHandle = getTxnHandleName(node);
 
-        if (txnParam) {
-          activeTxnHandles.push(txnParam);
+        if (txnHandle) {
+          activeTxnHandles.push(txnHandle);
 
           return;
         }
@@ -174,7 +194,8 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
-        const versionStr = USER_VERSION_RE.exec(sql)?.groups?.ver;
+        const cleanSql = stripSqlComments(sql);
+        const versionStr = USER_VERSION_RE.exec(cleanSql)?.groups?.ver;
 
         if (!versionStr) {
           return;
@@ -182,7 +203,7 @@ export const noUntransactedMigrationRule = defineRule({
 
         const version = Math.trunc(Number(versionStr));
 
-        if (version < 6 || !DDL_RE.test(sql)) {
+        if (version < 6 || !DDL_RE.test(cleanSql)) {
           return;
         }
 
@@ -197,7 +218,7 @@ export const noUntransactedMigrationRule = defineRule({
         });
       },
       "CallExpression:exit"(node) {
-        if (getTxnParamName(node)) {
+        if (getTxnHandleName(node)) {
           activeTxnHandles.pop();
         }
       },
