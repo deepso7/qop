@@ -9,9 +9,19 @@ type FnNode =
 type LocalBinding = FnNode | "shadowed";
 
 interface ScopeFrame {
+  readonly isFunctionScope: boolean;
   readonly locals: Map<string, LocalBinding>;
   readonly refs: { readonly name: string; readonly node: ESTree.Node }[];
 }
+
+const RUNTIME_TS_NODE_TYPES = new Set([
+  "TSEnumDeclaration",
+  "TSEnumMember",
+  "TSExportAssignment",
+  "TSModuleBlock",
+  "TSNonNullExpression",
+  "TSParameterProperty",
+]);
 
 const isInsideTypeNode = (node: ESTree.Node): boolean => {
   let child: ESTree.Node = node;
@@ -30,9 +40,13 @@ const isInsideTypeNode = (node: ESTree.Node): boolean => {
       if (cur.typeArguments === child) {
         return true;
       }
+    } else if (cur.type === "TSModuleDeclaration") {
+      if (cur.declare) {
+        return true;
+      }
     } else if (
-      cur.type !== "TSNonNullExpression" &&
-      cur.type.startsWith("TS")
+      cur.type.startsWith("TS") &&
+      !RUNTIME_TS_NODE_TYPES.has(cur.type)
     ) {
       return true;
     }
@@ -164,7 +178,10 @@ export const requireAccessibilityActionNameRule = defineRule({
   create(context) {
     const fnStack: FnNode[] = [];
     const fnChecksActionName = new WeakSet<FnNode>();
-    const scopeStack: ScopeFrame[] = [{ locals: new Map(), refs: [] }];
+
+    const scopeStack: ScopeFrame[] = [
+      { isFunctionScope: true, locals: new Map(), refs: [] },
+    ];
 
     const markEnclosingFunctions = () => {
       for (const fn of fnStack) {
@@ -172,20 +189,47 @@ export const requireAccessibilityActionNameRule = defineRule({
       }
     };
 
-    const pushScope = () => {
-      scopeStack.push({ locals: new Map(), refs: [] });
+    const pushScope = (isFunctionScope: boolean) => {
+      scopeStack.push({ isFunctionScope, locals: new Map(), refs: [] });
     };
 
-    const recordLocal = (name: string, binding: LocalBinding) => {
-      scopeStack.at(-1)?.locals.set(name, binding);
+    const pushBlockScope = () => {
+      pushScope(false);
     };
 
-    const recordPatternShadowed = (pattern: ESTree.Node | null | undefined) => {
+    const findTargetScope = (
+      hoistToFunction: boolean
+    ): ScopeFrame | undefined => {
+      if (!hoistToFunction) {
+        return scopeStack.at(-1);
+      }
+
+      for (let i = scopeStack.length - 1; i >= 0; i -= 1) {
+        if (scopeStack[i]?.isFunctionScope) {
+          return scopeStack[i];
+        }
+      }
+
+      return scopeStack[0];
+    };
+
+    const recordLocal = (
+      name: string,
+      binding: LocalBinding,
+      hoistToFunction = false
+    ) => {
+      findTargetScope(hoistToFunction)?.locals.set(name, binding);
+    };
+
+    const recordPatternShadowed = (
+      pattern: ESTree.Node | null | undefined,
+      hoistToFunction = false
+    ) => {
       const names: string[] = [];
       collectPatternNames(pattern, names);
 
       for (const name of names) {
-        recordLocal(name, "shadowed");
+        recordLocal(name, "shadowed", hoistToFunction);
       }
     };
 
@@ -220,7 +264,7 @@ export const requireAccessibilityActionNameRule = defineRule({
 
     const enterFn = (node: FnNode) => {
       fnStack.push(node);
-      pushScope();
+      pushScope(true);
 
       if (node.type === "FunctionExpression" && node.id?.name) {
         recordLocal(node.id.name, node);
@@ -239,10 +283,10 @@ export const requireAccessibilityActionNameRule = defineRule({
     return {
       ArrowFunctionExpression: enterFn,
       "ArrowFunctionExpression:exit": exitFn,
-      BlockStatement: pushScope,
+      BlockStatement: pushBlockScope,
       "BlockStatement:exit": popScope,
       CatchClause(node) {
-        pushScope();
+        pushBlockScope();
         recordPatternShadowed(node.param);
       },
       "CatchClause:exit": popScope,
@@ -251,6 +295,12 @@ export const requireAccessibilityActionNameRule = defineRule({
           recordLocal(node.id.name, "shadowed");
         }
       },
+      ForInStatement: pushBlockScope,
+      "ForInStatement:exit": popScope,
+      ForOfStatement: pushBlockScope,
+      "ForOfStatement:exit": popScope,
+      ForStatement: pushBlockScope,
+      "ForStatement:exit": popScope,
       FunctionDeclaration(node) {
         if (node.id?.name) {
           recordLocal(node.id.name, node);
@@ -271,14 +321,18 @@ export const requireAccessibilityActionNameRule = defineRule({
         recordLocal(node.local.name, "shadowed");
       },
       VariableDeclarator(node) {
+        const isVar =
+          node.parent?.type === "VariableDeclaration" &&
+          node.parent.kind === "var";
+
         if (node.id.type === "Identifier") {
           const fn = unwrapCallback(node.init ?? null);
-          recordLocal(node.id.name, fn ?? "shadowed");
+          recordLocal(node.id.name, fn ?? "shadowed", isVar);
 
           return;
         }
 
-        recordPatternShadowed(node.id);
+        recordPatternShadowed(node.id, isVar);
       },
       MemberExpression(node) {
         if (isActionNameMember(node) && !isInsideTypeNode(node)) {

@@ -11,6 +11,8 @@ type ExprKind =
 
 type TypeMap = Map<string, ESTree.TypeNode | ESTree.TSInterfaceBody>;
 
+type TypeScopes = readonly TypeMap[];
+
 const ARITHMETIC_OPS = new Set(["%", "*", "**", "+", "-", "/"]);
 
 const COMPARISON_OPS = new Set([
@@ -70,9 +72,24 @@ const readStaticKey = (key: ESTree.Node, computed: boolean): string | null => {
   return null;
 };
 
+const lookupType = (
+  name: string,
+  typeScopes: TypeScopes
+): ESTree.TypeNode | ESTree.TSInterfaceBody | undefined => {
+  for (let i = typeScopes.length - 1; i >= 0; i -= 1) {
+    const found = typeScopes[i]?.get(name);
+
+    if (found) {
+      return found;
+    }
+  }
+
+  return undefined;
+};
+
 const resolveMembersToKind = (
   members: readonly ESTree.TypeElement[],
-  typeMap: TypeMap,
+  typeScopes: TypeScopes,
   seen: Set<string>
 ): ExprKind => {
   const props = new Map<string, ExprKind>();
@@ -87,7 +104,7 @@ const resolveMembersToKind = (
     if (key) {
       props.set(
         key,
-        resolveTypeNode(member.typeAnnotation.typeAnnotation, typeMap, seen)
+        resolveTypeNode(member.typeAnnotation.typeAnnotation, typeScopes, seen)
       );
     }
   }
@@ -97,7 +114,7 @@ const resolveMembersToKind = (
 
 const resolveTypeReference = (
   node: ESTree.TSTypeReference,
-  typeMap: TypeMap,
+  typeScopes: TypeScopes,
   seen: Set<string>
 ): ExprKind => {
   if (node.typeName.type !== "Identifier") {
@@ -118,7 +135,7 @@ const resolveTypeReference = (
     return "unknown";
   }
 
-  const target = typeMap.get(name);
+  const target = lookupType(name, typeScopes);
 
   if (!target) {
     return "unknown";
@@ -128,15 +145,15 @@ const resolveTypeReference = (
   nextSeen.add(name);
 
   if (target.type === "TSInterfaceBody") {
-    return resolveMembersToKind(target.body, typeMap, nextSeen);
+    return resolveMembersToKind(target.body, typeScopes, nextSeen);
   }
 
-  return resolveTypeNode(target, typeMap, nextSeen);
+  return resolveTypeNode(target, typeScopes, nextSeen);
 };
 
 const resolveUnionType = (
   node: ESTree.TSUnionType,
-  typeMap: TypeMap,
+  typeScopes: TypeScopes,
   seen: Set<string>
 ): ExprKind => {
   const nonNullish: ExprKind[] = [];
@@ -150,7 +167,7 @@ const resolveUnionType = (
       continue;
     }
 
-    const resolved = resolveTypeNode(member, typeMap, seen);
+    const resolved = resolveTypeNode(member, typeScopes, seen);
 
     if (resolved === "number-or-string") {
       return "number-or-string";
@@ -192,9 +209,29 @@ const resolveLiteralType = (node: ESTree.TSLiteralType): ExprKind => {
   return "unknown";
 };
 
+const resolveIntersectionType = (
+  node: ESTree.TSIntersectionType,
+  typeScopes: TypeScopes,
+  seen: Set<string>
+): ExprKind => {
+  const merged = new Map<string, ExprKind>();
+
+  for (const part of node.types) {
+    const partKind = resolveTypeNode(part, typeScopes, seen);
+
+    if (isObjectKind(partKind)) {
+      for (const [k, v] of partKind.props) {
+        merged.set(k, v);
+      }
+    }
+  }
+
+  return merged.size > 0 ? { props: merged } : "unknown";
+};
+
 const resolveTypeNode = (
   node: ESTree.TypeNode | undefined,
-  typeMap: TypeMap,
+  typeScopes: TypeScopes,
   seen = new Set<string>()
 ): ExprKind => {
   if (!node) {
@@ -222,36 +259,24 @@ const resolveTypeNode = (
     return "array-or-string";
   }
 
-  if (node.type === "TSParenthesizedType") {
-    return resolveTypeNode(node.typeAnnotation, typeMap, seen);
+  if (node.type === "TSParenthesizedType" || node.type === "TSTypeOperator") {
+    return resolveTypeNode(node.typeAnnotation, typeScopes, seen);
   }
 
   if (node.type === "TSTypeLiteral") {
-    return resolveMembersToKind(node.members, typeMap, seen);
+    return resolveMembersToKind(node.members, typeScopes, seen);
   }
 
   if (node.type === "TSTypeReference") {
-    return resolveTypeReference(node, typeMap, seen);
+    return resolveTypeReference(node, typeScopes, seen);
   }
 
   if (node.type === "TSUnionType") {
-    return resolveUnionType(node, typeMap, seen);
+    return resolveUnionType(node, typeScopes, seen);
   }
 
   if (node.type === "TSIntersectionType") {
-    const merged = new Map<string, ExprKind>();
-
-    for (const part of node.types) {
-      const partKind = resolveTypeNode(part, typeMap, seen);
-
-      if (isObjectKind(partKind)) {
-        for (const [k, v] of partKind.props) {
-          merged.set(k, v);
-        }
-      }
-    }
-
-    return merged.size > 0 ? { props: merged } : "unknown";
+    return resolveIntersectionType(node, typeScopes, seen);
   }
 
   return "unknown";
@@ -275,7 +300,7 @@ const lookupBinding = (
 const resolveObjectExpression = (
   node: ESTree.ObjectExpression,
   scopes: readonly Map<string, ExprKind>[],
-  typeMap: TypeMap
+  typeScopes: TypeScopes
 ): ExprKind => {
   const props = new Map<string, ExprKind>();
 
@@ -287,7 +312,7 @@ const resolveObjectExpression = (
     const key = readStaticKey(prop.key, prop.computed);
 
     if (key) {
-      props.set(key, resolveExprKind(prop.value, scopes, typeMap));
+      props.set(key, resolveExprKind(prop.value, scopes, typeScopes));
     }
   }
 
@@ -297,14 +322,14 @@ const resolveObjectExpression = (
 const resolveMemberKind = (
   node: ESTree.MemberExpression,
   scopes: readonly Map<string, ExprKind>[],
-  typeMap: TypeMap
+  typeScopes: TypeScopes
 ): ExprKind => {
   if (node.computed || node.property.type !== "Identifier") {
     return "unknown";
   }
 
   const propName = node.property.name;
-  const objKind = resolveExprKind(node.object, scopes, typeMap);
+  const objKind = resolveExprKind(node.object, scopes, typeScopes);
 
   if (isObjectKind(objKind)) {
     return objKind.props.get(propName) ?? "unknown";
@@ -316,9 +341,7 @@ const resolveMemberKind = (
 
   if (
     propName === "length" &&
-    (objKind === "array-or-string" ||
-      objKind === "number-or-string" ||
-      objKind === "unknown")
+    (objKind === "array-or-string" || objKind === "number-or-string")
   ) {
     return "number-or-string";
   }
@@ -449,7 +472,7 @@ const resolveSimpleExprKind = (
 const resolveExprKind = (
   node: ESTree.Expression | ESTree.PrivateIdentifier | undefined,
   scopes: readonly Map<string, ExprKind>[],
-  typeMap: TypeMap
+  typeScopes: TypeScopes
 ): ExprKind => {
   if (!node) {
     return "unknown";
@@ -460,15 +483,15 @@ const resolveExprKind = (
     node.type === "TSSatisfiesExpression" ||
     node.type === "TSTypeAssertion"
   ) {
-    const annotated = resolveTypeNode(node.typeAnnotation, typeMap);
+    const annotated = resolveTypeNode(node.typeAnnotation, typeScopes);
 
     return annotated === "unknown"
-      ? resolveExprKind(node.expression, scopes, typeMap)
+      ? resolveExprKind(node.expression, scopes, typeScopes)
       : annotated;
   }
 
   if (node.type === "TSNonNullExpression" || node.type === "ChainExpression") {
-    return resolveExprKind(node.expression, scopes, typeMap);
+    return resolveExprKind(node.expression, scopes, typeScopes);
   }
 
   const simple = resolveSimpleExprKind(node);
@@ -478,12 +501,12 @@ const resolveExprKind = (
   }
 
   if (node.type === "ObjectExpression") {
-    return resolveObjectExpression(node, scopes, typeMap);
+    return resolveObjectExpression(node, scopes, typeScopes);
   }
 
   if (node.type === "LogicalExpression") {
-    const leftKind = resolveExprKind(node.left, scopes, typeMap);
-    const rightKind = resolveExprKind(node.right, scopes, typeMap);
+    const leftKind = resolveExprKind(node.left, scopes, typeScopes);
+    const rightKind = resolveExprKind(node.right, scopes, typeScopes);
 
     return leftKind === "number-or-string" || rightKind === "number-or-string"
       ? "number-or-string"
@@ -495,7 +518,7 @@ const resolveExprKind = (
   }
 
   if (node.type === "MemberExpression") {
-    return resolveMemberKind(node, scopes, typeMap);
+    return resolveMemberKind(node, scopes, typeScopes);
   }
 
   return "unknown";
@@ -506,7 +529,7 @@ const bindPattern = (
   kind: ExprKind,
   scope: Map<string, ExprKind>,
   scopes: readonly Map<string, ExprKind>[],
-  typeMap: TypeMap
+  typeScopes: TypeScopes
 ): void => {
   if (!pattern) {
     return;
@@ -514,7 +537,7 @@ const bindPattern = (
 
   if (pattern.type === "Identifier") {
     const annotated = pattern.typeAnnotation
-      ? resolveTypeNode(pattern.typeAnnotation.typeAnnotation, typeMap)
+      ? resolveTypeNode(pattern.typeAnnotation.typeAnnotation, typeScopes)
       : "unknown";
 
     scope.set(pattern.name, annotated === "unknown" ? kind : annotated);
@@ -525,17 +548,17 @@ const bindPattern = (
   if (pattern.type === "AssignmentPattern") {
     const fallbackKind =
       kind === "unknown"
-        ? resolveExprKind(pattern.right, scopes, typeMap)
+        ? resolveExprKind(pattern.right, scopes, typeScopes)
         : kind;
 
-    bindPattern(pattern.left, fallbackKind, scope, scopes, typeMap);
+    bindPattern(pattern.left, fallbackKind, scope, scopes, typeScopes);
 
     return;
   }
 
   if (pattern.type === "ObjectPattern") {
     const annotated = pattern.typeAnnotation
-      ? resolveTypeNode(pattern.typeAnnotation.typeAnnotation, typeMap)
+      ? resolveTypeNode(pattern.typeAnnotation.typeAnnotation, typeScopes)
       : "unknown";
 
     const objKind = annotated === "unknown" ? kind : annotated;
@@ -552,7 +575,7 @@ const bindPattern = (
           ? (objKind.props.get(key) ?? "unknown")
           : "unknown";
 
-      bindPattern(prop.value, propKind, scope, scopes, typeMap);
+      bindPattern(prop.value, propKind, scope, scopes, typeScopes);
     }
   }
 };
@@ -587,14 +610,26 @@ export const noRnFalsyAndRule = defineRule({
     type: "problem",
   },
   create(context) {
-    const typeMap: TypeMap = new Map();
+    const typeScopes: TypeMap[] = [new Map()];
     const scopes: Map<string, ExprKind>[] = [new Map()];
 
-    const pushScope = () => {
+    const pushScope = (
+      stmts?: readonly (ESTree.Statement | ESTree.ModuleDeclaration)[]
+    ) => {
+      const typeMap: TypeMap = new Map();
+
+      if (stmts) {
+        for (const stmt of stmts) {
+          registerTypeDeclaration(stmt, typeMap);
+        }
+      }
+
+      typeScopes.push(typeMap);
       scopes.push(new Map());
     };
 
     const popScope = () => {
+      typeScopes.pop();
       scopes.pop();
     };
 
@@ -604,27 +639,36 @@ export const noRnFalsyAndRule = defineRule({
         | ESTree.FunctionDeclaration
         | ESTree.FunctionExpression
     ) => {
+      typeScopes.push(new Map());
       const scope = new Map<string, ExprKind>();
       scopes.push(scope);
 
       for (const param of node.params) {
-        bindPattern(param, "unknown", scope, scopes, typeMap);
+        bindPattern(param, "unknown", scope, scopes, typeScopes);
       }
     };
 
     return {
       Program(node) {
+        const [rootTypes] = typeScopes;
+
+        if (!rootTypes) {
+          return;
+        }
+
         for (const stmt of node.body) {
-          registerTypeDeclaration(stmt, typeMap);
+          registerTypeDeclaration(stmt, rootTypes);
         }
       },
       TSInterfaceDeclaration(node) {
-        typeMap.set(node.id.name, node.body);
+        typeScopes.at(-1)?.set(node.id.name, node.body);
       },
       TSTypeAliasDeclaration(node) {
-        typeMap.set(node.id.name, node.typeAnnotation);
+        typeScopes.at(-1)?.set(node.id.name, node.typeAnnotation);
       },
-      BlockStatement: pushScope,
+      BlockStatement(node) {
+        pushScope(node.body);
+      },
       "BlockStatement:exit": popScope,
       ArrowFunctionExpression: enterFn,
       "ArrowFunctionExpression:exit": popScope,
@@ -642,10 +686,10 @@ export const noRnFalsyAndRule = defineRule({
         const initKind = resolveExprKind(
           node.init ?? undefined,
           scopes,
-          typeMap
+          typeScopes
         );
 
-        bindPattern(node.id, initKind, currentScope, scopes, typeMap);
+        bindPattern(node.id, initKind, currentScope, scopes, typeScopes);
       },
       JSXExpressionContainer(node) {
         if (
@@ -663,7 +707,7 @@ export const noRnFalsyAndRule = defineRule({
 
         if (
           !isJsxNode(expr.right) ||
-          resolveExprKind(expr.left, scopes, typeMap) !== "number-or-string"
+          resolveExprKind(expr.left, scopes, typeScopes) !== "number-or-string"
         ) {
           return;
         }

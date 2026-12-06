@@ -1,9 +1,11 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/giu;
+const USER_VERSION_RE =
+  /\bPRAGMA\s+user_version\s*=\s*['"]?(?<ver>\d+)['"]?\b/giu;
 
-const USER_VERSION_STMT_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
+const USER_VERSION_STMT_RE =
+  /\bPRAGMA\s+user_version\s*=\s*['"]?(?<ver>\d+)['"]?\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
 
@@ -69,10 +71,17 @@ const scanBlockComment = (sql: string, start: number): number => {
   return i + 2;
 };
 
+const PURE_DIGITS_RE = /^\d+$/u;
+
+const unquoteDoubled = (raw: string, quote: string): string =>
+  raw.slice(1, -1).replaceAll(quote + quote, quote);
+
 /**
  * Strip SQLite comments and neutralize single-quoted string literals and
- * quoted identifiers (`"..."`, `` `...` ``, `[...]`) so keywords, `--`, `/*`,
- * or `;` inside literals or identifiers never confuse migration detection.
+ * quoted identifiers (`"..."`, `` `...` ``, `[...]`) while preserving safe
+ * pragma tokens (`user_version` identifiers and pure-digit values) so
+ * `PRAGMA "user_version" = '7'` is detected without letting arbitrary strings
+ * or identifiers spoof keywords or comments.
  */
 const sanitizeSql = (sql: string): string => {
   let out = "";
@@ -83,20 +92,36 @@ const sanitizeSql = (sql: string): string => {
     const next = sql[i + 1];
 
     if (ch === "'") {
-      i = scanDoubledQuote(sql, i, "'");
-      out += "''";
+      const end = scanDoubledQuote(sql, i, "'");
+      const content = unquoteDoubled(sql.slice(i, end), "'");
+
+      out += PURE_DIGITS_RE.test(content) ? `'${content}'` : "''";
+      i = end;
       continue;
     }
 
     if (ch === '"' || ch === "`") {
-      i = scanDoubledQuote(sql, i, ch);
-      out += '"_"';
+      const end = scanDoubledQuote(sql, i, ch);
+      const content = unquoteDoubled(sql.slice(i, end), ch);
+
+      if (content.toLowerCase() === "user_version") {
+        out += "user_version";
+      } else if (PURE_DIGITS_RE.test(content)) {
+        out += `"${content}"`;
+      } else {
+        out += '"_"';
+      }
+
+      i = end;
       continue;
     }
 
     if (ch === "[") {
-      i = scanBracketIdentifier(sql, i);
-      out += '"_"';
+      const end = scanBracketIdentifier(sql, i);
+      const content = sql.slice(i + 1, end - 1);
+
+      out += content.toLowerCase() === "user_version" ? "user_version" : '"_"';
+      i = end;
       continue;
     }
 

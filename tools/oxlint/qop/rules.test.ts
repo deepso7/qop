@@ -75,6 +75,20 @@ import { withUniwind } from "uniwind";
 
 const BadView = withUniwind(View);
 
+interface User {
+  readonly name: string;
+}
+
+export const LocalShadowedUser = () => {
+  interface User {
+    readonly name: boolean;
+  }
+
+  const local: User = { name: true };
+
+  return <View>{local.name && <TouchableOpacity />}</View>;
+};
+
 export const Bad = ({
   items,
   ts,
@@ -82,7 +96,7 @@ export const Bad = ({
 }: {
   items: readonly string[];
   ts: number;
-  user: { readonly name: string };
+  user: User;
 }) => {
   const [, setY] = useState(0);
   const fmt = new Intl.DateTimeFormat("en-US");
@@ -147,11 +161,13 @@ import { Pressable, Text, View } from "react-native";
 
 export const Good = ({
   count,
+  getProps,
   showTitle,
   locale,
   timestamp,
 }: {
   count: number;
+  getProps: () => { readonly length: boolean };
   showTitle: boolean;
   locale: string;
   timestamp: number;
@@ -164,6 +180,7 @@ export const Good = ({
       {showTitle && <Pressable />}
       {{ length: true }.length && <Pressable />}
       {{ size: true }.size && <Pressable />}
+      {getProps().length && <Pressable />}
     </View>
   );
 };
@@ -217,7 +234,7 @@ export const migrate = async (db: SqliteDb) => {
 
   await db.execAsync(\`
     CREATE TABLE "contact--archive" (id INTEGER);
-    PRAGMA user_version = 8;
+    PRAGMA "user_version" = '8';
   \`);
 
   await db.withExclusiveTransactionAsync(async () => {
@@ -226,6 +243,18 @@ export const migrate = async (db: SqliteDb) => {
       PRAGMA user_version = 9;
     \`);
   });
+};
+
+const outerUnchecked = () => {
+  // Missing actionName check.
+};
+
+export const LoopLeak = ({ handlers }: { handlers: readonly (() => void)[] }) => {
+  for (const outerUnchecked of handlers) {
+    outerUnchecked();
+  }
+
+  return <Pressable onAccessibilityAction={outerUnchecked} />;
 };
 
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
@@ -262,7 +291,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     assert.equal(
       codes.filter((c) => c === "qop(require-accessibility-action-name)")
         .length,
-      2,
+      3,
       `got: ${codes.join(",")}`
     );
     assert.equal(
@@ -327,22 +356,25 @@ export const DirectShadowedRow = ({
 
 export const outerRef = handleAction;
 
-export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleDestructured = ({
-    nativeEvent: { "actionName": action },
-  }: {
-    readonly nativeEvent: { readonly actionName: string };
-  }) => {
-    if (action === "pin") {
-      void Haptics.selectionAsync().catch(() => {
-        // Best-effort haptics.
-      });
-      onToggle();
-    }
-  };
+// oxlint-disable-next-line typescript/no-namespace
+export namespace Actions {
+  export const Row = ({ onToggle }: { onToggle: () => void }) => {
+    const handleDestructured = ({
+      nativeEvent: { "actionName": action },
+    }: {
+      readonly nativeEvent: { readonly actionName: string };
+    }) => {
+      if (action === "pin") {
+        void Haptics.selectionAsync().catch(() => {
+          // Best-effort haptics.
+        });
+        onToggle();
+      }
+    };
 
-  return <Pressable onAccessibilityAction={handleDestructured} />;
-};
+    return <Pressable onAccessibilityAction={handleDestructured} />;
+  };
+}
 `
       )
     );
