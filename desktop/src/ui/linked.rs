@@ -123,13 +123,7 @@ fn sidebar(ui: &Ui, t: &Theme, l: &Linked) -> El {
             settings_open,
             |ui: &mut Ui, tx| ui.show(Pane::Settings, tx),
         ));
-    col()
-        .key("sidebar")
-        .w(SIDEBAR)
-        .h_full()
-        .fill(t.sidebar)
-        .system_material(SystemMaterial::Glass)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
+    sidebar_surface(t)
         .child(header)
         .child(
             col()
@@ -147,6 +141,22 @@ fn sidebar(ui: &Ui, t: &Theme, l: &Linked) -> El {
                 .child(list.grow(1.0).min_h(0.0)),
         )
         .child(footer)
+}
+
+pub(super) fn sidebar_surface(t: &Theme) -> El {
+    col()
+        .key("sidebar")
+        .w(SIDEBAR)
+        .h_full()
+        .fill(t.sidebar)
+        .system_material(SystemMaterial::Popover)
+        .child(
+            el().key("sidebar-veil")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(t.sidebar_veil)
+                .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
+                .a11y_hidden(),
+        )
 }
 
 fn new_chat_button(ui: &Ui, t: &Theme) -> El {

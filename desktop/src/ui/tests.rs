@@ -244,7 +244,25 @@ fn tab_reaches_a_conversation_row_and_space_opens_it() {
 }
 
 #[test]
-fn workspace_sidebar_requests_glass_and_draws_its_headless_fill() {
+fn workspace_sidebar_requests_popover_and_tints_its_headless_fill() {
+    fn bare_sidebar(_: &(), _: &mut rune::Cx<()>) -> rune::El {
+        let t = Theme {
+            sidebar: Color::TRANSPARENT,
+            sidebar_veil: Color::TRANSPARENT,
+            ..Theme::new(false)
+        };
+        super::linked::sidebar_surface(&t)
+    }
+    let mut probe = Runtime::new((), bare_sidebar, (244.0, 660.0), Env::new(false, 2.0));
+    probe.frame(0.0);
+    // Only a material supplies a fallback without an explicit fill. Glass uses negative radii.
+    let material = probe
+        .instances
+        .iter()
+        .find(|q| q.rect == [0.0, 0.0, 488.0, 1320.0] && q.fill[3] > 0.0)
+        .expect("the sidebar requests a native material");
+    assert!(material.radii.into_iter().all(f32::is_sign_positive));
+
     for dark in [false, true] {
         let (tx, _) = mpsc::channel();
         let mut ui = Ui::new(tx);
@@ -261,17 +279,23 @@ fn workspace_sidebar_requests_glass_and_draws_its_headless_fill() {
                 .unwrap()
         };
         let sidebar = by_key("sidebar");
+        let veil = by_key("sidebar-veil");
         assert_eq!(by_key("root").fill.a, 0.0);
         assert_eq!(by_key("linked").fill.a, 0.0);
         assert_eq!(by_key("main").fill, t.paper);
+        assert_eq!(veil.rect, sidebar.rect);
+        assert_eq!(veil.fill, t.sidebar.alpha(if dark { 0.78 } else { 0.72 }));
         let rect = sidebar.rect.map(|v| v * 2.0);
-        let fill = rt
-            .instances
+        rt.instances
             .iter()
             .find(|q| q.rect == rect && q.fill == t.sidebar.premul(1.0))
             .expect("headless sidebar paints the theme's solid fallback");
-        // Rune doesn't expose material metadata; Glass forces continuous (negative) radii.
-        assert!(fill.radii.into_iter().all(f32::is_sign_negative));
+        assert!(
+            rt.instances
+                .iter()
+                .any(|q| q.rect == rect && q.fill == veil.fill.premul(1.0)),
+            "the tint veil draws over the opaque fallback"
+        );
     }
 
     let (rt, _) = open(fake::welcome);

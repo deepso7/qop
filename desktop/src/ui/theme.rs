@@ -18,6 +18,7 @@ pub struct Theme {
     /// traffic lights); 0 where the native frame stays. Set per frame from `Cx::chrome_insets`.
     pub controls_lead: f32,
     pub sidebar: Color,
+    pub sidebar_veil: Color,
     /// The main canvas.
     pub paper: Color,
     pub ink: Color,
@@ -77,12 +78,14 @@ impl Theme {
             )
         };
         let paper = neutral("#faf9f7", "#191918");
+        let sidebar = neutral("#f2f1ed", "#141413");
         let ink = neutral("#262522", "#ecebe8");
         let danger = neutral("#c2181d", "#fa6863");
         let border = neutral("#e4e2dd", "#2c2c29");
         Theme {
             controls_lead: 0.0,
-            sidebar: neutral("#f2f1ed", "#141413"),
+            sidebar,
+            sidebar_veil: sidebar.alpha(if dark { 0.78 } else { 0.72 }),
             paper,
             ink,
             muted: neutral("#615e57", "#9a9994"),
