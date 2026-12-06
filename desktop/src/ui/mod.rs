@@ -265,12 +265,13 @@ pub fn normalize_handle(s: &str) -> String {
     s.trim().trim_start_matches('@').to_lowercase()
 }
 
-/// Root view: the current phase's screen, crossfading and lifting in when the phase changes.
+/// Root view: the linked workspace or the animated onboarding screens.
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let t = Theme {
         controls_lead: cx.chrome_insets().leading,
         ..Theme::new(cx.system_dark())
     };
+    let root = col().key("root").w_full().h_full();
     let (key, screen) = match &ui.model.phase {
         Phase::Starting => ("starting", onboard::starting(&t)),
         Phase::EnterHandle(e) => ("enter-handle", onboard::enter_handle(ui, &t, e)),
@@ -285,17 +286,16 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             ),
             None => ("awaiting", onboard::awaiting(&t, a)),
         },
-        Phase::Linked(l) => ("linked", linked::linked(ui, &t, l)),
+        // The native sidebar material sits below Rune's surface; an ancestor fill would cover it.
+        Phase::Linked(l) => {
+            return root.child(linked::linked(ui, &t, l).key("linked").w_full().h_full());
+        }
         Phase::Revoked(r) => ("revoked", onboard::revoked(&t, r)),
     };
     let enter = Transition::offset(0.0, 10.0)
         .combined(Transition::opacity())
         .springs(motion::SCREEN);
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(t.paper)
+    root.fill(t.paper)
         .child(screen.key(key).w_full().h_full().transition(enter))
 }
 

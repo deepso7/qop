@@ -1,8 +1,8 @@
 //! The linked workspace: conversation sidebar, chat, New chat and Settings.
 
 use rune::{
-    Color, Cursor, El, GrowthSpec, ScrollSpec, Transition, auto_grow, col, el, row, spacer, text,
-    text_input,
+    Color, Cursor, El, GrowthSpec, ScrollSpec, SystemMaterial, Transition, auto_grow, col, el, row,
+    spacer, text, text_input,
 };
 
 use super::kit::{self, Field, Kind};
@@ -128,6 +128,7 @@ fn sidebar(ui: &Ui, t: &Theme, l: &Linked) -> El {
         .w(SIDEBAR)
         .h_full()
         .fill(t.sidebar)
+        .system_material(SystemMaterial::Glass)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
         .child(header)
         .child(

@@ -244,6 +244,48 @@ fn tab_reaches_a_conversation_row_and_space_opens_it() {
 }
 
 #[test]
+fn workspace_sidebar_requests_glass_and_draws_its_headless_fill() {
+    for dark in [false, true] {
+        let (tx, _) = mpsc::channel();
+        let mut ui = Ui::new(tx);
+        fake::chat(&mut ui);
+        let mut rt = Runtime::new(ui, view, (980.0, 660.0), Env::new(dark, 2.0));
+        rt.frame(0.0);
+
+        let t = Theme::new(dark);
+        let elements = rt.elements();
+        let by_key = |key| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+        };
+        let sidebar = by_key("sidebar");
+        assert_eq!(by_key("root").fill.a, 0.0);
+        assert_eq!(by_key("linked").fill.a, 0.0);
+        assert_eq!(by_key("main").fill, t.paper);
+        let rect = sidebar.rect.map(|v| v * 2.0);
+        let fill = rt
+            .instances
+            .iter()
+            .find(|q| q.rect == rect && q.fill == t.sidebar.premul(1.0))
+            .expect("headless sidebar paints the theme's solid fallback");
+        // Rune doesn't expose material metadata; Glass forces continuous (negative) radii.
+        assert!(fill.radii.into_iter().all(f32::is_sign_negative));
+    }
+
+    let (rt, _) = open(fake::welcome);
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("root"))
+            .unwrap()
+            .fill,
+        Theme::new(false).paper
+    );
+}
+
+#[test]
 fn workspace_headers_align_and_settings_opens_from_the_sidebar_footer() {
     for scene in [
         fake::chat,

@@ -57,12 +57,19 @@ fn open() -> Result<Parts, String> {
     let store = Store::open(&dir).map_err(|error| error.to_string())?;
     let keys = KeyStore::for_data_dir(&dir);
     check_device_key(&store, &keys)?;
-    Ok(Parts { config, store, keys })
+    Ok(Parts {
+        config,
+        store,
+        keys,
+    })
 }
 
 /// Runs the engine to completion on a multi-threaded tokio runtime (on the calling thread).
 fn run_engine(parts: Parts, publish: Publish, commands: UnboundedReceiver<Command>) {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     runtime.block_on(Engine::live(parts.config, parts.store, parts.keys, publish).run(commands));
 }
 
@@ -77,10 +84,21 @@ fn run_ui(parts: Option<Parts>) {
         poll: Some(ui::poll),
         on_key: Some(ui::on_key),
         // Replaced by `init` below; scenes and tests build their own `Ui`.
-        ..AppSpec::new("qop", (980.0, 660.0), || Ui::new(mpsc::channel().0), ui::view)
+        ..AppSpec::new(
+            "qop",
+            (980.0, 660.0),
+            || Ui::new(mpsc::channel().0),
+            ui::view,
+        )
     };
-    // Content runs under a 56 pt titlebar band with the traffic lights centred in it.
-    let app = App::new(spec).titlebar(Titlebar::new(ui::theme::TITLEBAR)).init(move || Ui::new(commands));
+    // Content runs under the titlebar with the traffic lights centred in its band.
+    let app = App::new(spec)
+        .window_options(rune::WindowOptions {
+            transparent: cfg!(target_os = "macos"),
+            ..Default::default()
+        })
+        .titlebar(Titlebar::new(ui::theme::TITLEBAR))
+        .init(move || Ui::new(commands));
     if let Some(parts) = parts {
         let handle = app.handle();
         let print = std::env::var_os("QOP_PRINT_OFFER").is_some();
@@ -124,7 +142,11 @@ fn headless(args: &[String]) -> ExitCode {
         }
     };
     let (commands, inbox) = unbounded_channel();
-    if let Some(handle) = args.windows(2).find(|pair| pair[0] == "--link").map(|pair| pair[1].clone()) {
+    if let Some(handle) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--link")
+        .map(|pair| pair[1].clone())
+    {
         // Ignored (and logged) unless the device starts unlinked.
         let _ = commands.send(Command::SubmitHandle(handle));
     }
@@ -152,7 +174,11 @@ fn read_commands(commands: UnboundedSender<Command>, latest: Arc<Mutex<Model>>) 
                 let words: Vec<&str> = line.split_whitespace().collect();
                 let model = latest.lock().unwrap().clone();
                 let conversation = |handle: &str| match &model.phase {
-                    Phase::Linked(l) => l.conversations.iter().find(|c| c.peer == handle).map(|c| c.id.clone()),
+                    Phase::Linked(l) => l
+                        .conversations
+                        .iter()
+                        .find(|c| c.peer == handle)
+                        .map(|c| c.id.clone()),
                     _ => None,
                 };
                 let command = match words.as_slice() {
@@ -164,10 +190,12 @@ fn read_commands(commands: UnboundedSender<Command>, latest: Arc<Mutex<Model>>) 
                     ["chat", handle] => Some(Command::StartChat((*handle).to_owned())),
                     ["open", handle] => conversation(handle).map(Command::OpenConversation),
                     ["earlier", handle] => conversation(handle).map(Command::LoadEarlier),
-                    ["send", handle, ..] => conversation(handle).map(|conversation| Command::Send {
-                        conversation,
-                        text: words[2..].join(" "),
-                    }),
+                    ["send", handle, ..] => {
+                        conversation(handle).map(|conversation| Command::Send {
+                            conversation,
+                            text: words[2..].join(" "),
+                        })
+                    }
                     ["retry", prefix] => match &model.phase {
                         Phase::Linked(l) => l
                             .conversations
@@ -197,12 +225,20 @@ fn read_commands(commands: UnboundedSender<Command>, latest: Arc<Mutex<Model>>) 
 /// One line per model, for logs and e2e scripts.
 fn describe(model: &Model) -> String {
     let offer = |offer: Option<&model::Offer>| {
-        offer.map_or_else(|| "none".into(), |o| format!("{} fingerprint={}", o.code, o.fingerprint))
+        offer.map_or_else(
+            || "none".into(),
+            |o| format!("{} fingerprint={}", o.code, o.fingerprint),
+        )
     };
     match &model.phase {
         Phase::Starting => "phase=Starting".into(),
         Phase::EnterHandle(e) => format!("phase=EnterHandle lookup={:?}", e.lookup),
-        Phase::Pairing(p) => format!("phase=Pairing handle={} relay={:?} offer={}", p.handle, p.relay, offer(p.offer.as_ref())),
+        Phase::Pairing(p) => format!(
+            "phase=Pairing handle={} relay={:?} offer={}",
+            p.handle,
+            p.relay,
+            offer(p.offer.as_ref())
+        ),
         Phase::AwaitingEnrollment(a) => format!(
             "phase=AwaitingEnrollment handle={} progress={:?} relay={:?} recovery={}",
             a.handle,
