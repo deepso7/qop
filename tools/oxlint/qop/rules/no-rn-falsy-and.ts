@@ -1,8 +1,6 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const NUMERIC_PROPS = new Set(["length", "size"]);
-
 const ARITHMETIC_OPS = new Set(["%", "*", "+", "-", "/"]);
 
 const isJsxNode = (node: ESTree.Node): boolean =>
@@ -10,9 +8,8 @@ const isJsxNode = (node: ESTree.Node): boolean =>
 
 /**
  * Without TS type information, flag only syntactically provable number/string
- * operands (`.length`, `.size`, arithmetic, string/number literals, templates,
- * `Number(...)`/`String(...)`) so plain booleans like `showTitle` never trigger
- * false positives.
+ * operands (`.length`, arithmetic, string/number literals, templates,
+ * `Number(...)`/`String(...)`) so boolean properties never false-positive.
  */
 const isProvablyPrimitive = (node: ESTree.Expression): boolean => {
   if (node.type === "Literal") {
@@ -49,7 +46,7 @@ const isProvablyPrimitive = (node: ESTree.Expression): boolean => {
     !node.computed &&
     node.property.type === "Identifier"
   ) {
-    return NUMERIC_PROPS.has(node.property.name);
+    return node.property.name === "length";
   }
 
   if (node.type === "CallExpression" && node.callee.type === "Identifier") {

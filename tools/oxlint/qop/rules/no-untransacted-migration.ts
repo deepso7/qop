@@ -1,10 +1,6 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const SQL_LINE_COMMENT_RE = /--[^\n]*/gu;
-
-const SQL_BLOCK_COMMENT_RE = /\/\*[\s\S]*?\*\//gu;
-
 const USER_VERSION_RE = /\bPRAGMA\s+user_version\s*=\s*(?<ver>\d+)\b/iu;
 
 const DDL_RE = /\b(?:ALTER|CREATE|DROP)\s+TABLE\b/iu;
@@ -14,15 +10,64 @@ const BEGIN_RE =
 
 const COMMIT_RE = /^\s*COMMIT(?:\s+TRANSACTION)?\s*$/iu;
 
-const TXN_WRAPPER_METHODS = new Set([
-  "withExclusiveTransactionAsync",
-  "withTransactionAsync",
-]);
+/** Strip `--` and block comments while preserving single-quoted SQL string literals. */
+const stripSqlComments = (sql: string): string => {
+  let out = "";
+  let i = 0;
 
-const stripSqlComments = (sql: string): string =>
-  sql
-    .replaceAll(SQL_BLOCK_COMMENT_RE, " ")
-    .replaceAll(SQL_LINE_COMMENT_RE, " ");
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (ch === "'") {
+      out += ch;
+      i += 1;
+
+      while (i < sql.length) {
+        const inner = sql[i];
+        out += inner;
+        i += 1;
+
+        if (inner === "'" && sql[i] === "'") {
+          out += "'";
+          i += 1;
+        } else if (inner === "'") {
+          break;
+        }
+      }
+
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      i += 2;
+
+      while (i < sql.length && sql[i] !== "\n") {
+        i += 1;
+      }
+
+      out += " ";
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+
+      while (i + 1 < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        i += 1;
+      }
+
+      i += 2;
+      out += " ";
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+};
 
 const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   if (!node) {
@@ -42,8 +87,8 @@ const extractStaticSql = (node: ESTree.Node | undefined): string | null => {
   return null;
 };
 
-const isDdlAndVersionInsideSameTransaction = (rawSql: string): boolean => {
-  const statements = stripSqlComments(rawSql)
+const isDdlAndVersionInsideSameTransaction = (cleanSql: string): boolean => {
+  const statements = cleanSql
     .split(";")
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
@@ -109,37 +154,41 @@ const isDdlAndVersionInsideSameTransaction = (rawSql: string): boolean => {
   return !sawDdlOutside && !sawVersionOutside;
 };
 
-const getTxnHandleName = (node: ESTree.CallExpression): string | null => {
+const getDirectTxnCallbackHandle = (
+  fnNode: ESTree.ArrowFunctionExpression | ESTree.FunctionExpression
+): string | null => {
+  const { parent } = fnNode;
+
   if (
-    node.callee.type !== "MemberExpression" ||
-    node.callee.computed ||
-    node.callee.property.type !== "Identifier" ||
-    !TXN_WRAPPER_METHODS.has(node.callee.property.name)
+    !parent ||
+    parent.type !== "CallExpression" ||
+    parent.arguments[0] !== fnNode ||
+    parent.callee.type !== "MemberExpression" ||
+    parent.callee.computed ||
+    parent.callee.property.type !== "Identifier"
   ) {
     return null;
   }
 
-  const [callback] = node.arguments;
+  const method = parent.callee.property.name;
 
-  if (
-    !callback ||
-    (callback.type !== "ArrowFunctionExpression" &&
-      callback.type !== "FunctionExpression")
-  ) {
-    return null;
+  if (method === "withExclusiveTransactionAsync") {
+    const [param] = fnNode.params;
+
+    return param?.type === "Identifier" ? param.name : null;
   }
 
-  const [param] = callback.params;
+  if (method === "withTransactionAsync") {
+    const [param] = fnNode.params;
 
-  if (param?.type === "Identifier") {
-    return param.name;
-  }
+    if (param?.type === "Identifier") {
+      return param.name;
+    }
 
-  if (
-    callback.params.length === 0 &&
-    node.callee.object.type === "Identifier"
-  ) {
-    return node.callee.object.name;
+    return fnNode.params.length === 0 &&
+      parent.callee.object.type === "Identifier"
+      ? parent.callee.object.name
+      : null;
   }
 
   return null;
@@ -150,27 +199,43 @@ export const noUntransactedMigrationRule = defineRule({
   meta: {
     docs: {
       description:
-        "Require SQLite schema migrations (user_version >= 6) passed to execAsync to wrap DDL and PRAGMA user_version inside the same BEGIN ... COMMIT transaction or a transaction callback handle.",
+        "Require SQLite schema migrations (user_version >= 6) passed to execAsync to wrap DDL and PRAGMA user_version inside the same BEGIN ... COMMIT transaction or direct transaction callback.",
     },
     messages: {
       untransacted:
-        "Wrap schema migration `PRAGMA user_version = {{version}}` and its DDL inside the same `BEGIN; ... COMMIT;` transaction (or execute via a transaction callback handle).",
+        "Wrap schema migration `PRAGMA user_version = {{version}}` and its DDL inside the same `BEGIN; ... COMMIT;` transaction (or execute directly via a transaction callback handle).",
     },
     type: "problem",
   },
   create(context) {
-    const activeTxnHandles: string[] = [];
+    const fnTxnHandleStack: (string | null)[] = [];
+
+    const enterFn = (
+      node:
+        | ESTree.ArrowFunctionExpression
+        | ESTree.FunctionDeclaration
+        | ESTree.FunctionExpression
+    ) => {
+      const handle =
+        node.type === "FunctionDeclaration"
+          ? null
+          : getDirectTxnCallbackHandle(node);
+
+      fnTxnHandleStack.push(handle);
+    };
+
+    const exitFn = () => {
+      fnTxnHandleStack.pop();
+    };
 
     return {
+      ArrowFunctionExpression: enterFn,
+      "ArrowFunctionExpression:exit": exitFn,
+      FunctionDeclaration: enterFn,
+      "FunctionDeclaration:exit": exitFn,
+      FunctionExpression: enterFn,
+      "FunctionExpression:exit": exitFn,
       CallExpression(node) {
-        const txnHandle = getTxnHandleName(node);
-
-        if (txnHandle) {
-          activeTxnHandles.push(txnHandle);
-
-          return;
-        }
-
         if (
           node.callee.type !== "MemberExpression" ||
           node.callee.computed ||
@@ -180,9 +245,12 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
+        const directTxnHandle = fnTxnHandleStack.at(-1) ?? null;
+
         if (
+          directTxnHandle !== null &&
           node.callee.object.type === "Identifier" &&
-          activeTxnHandles.includes(node.callee.object.name)
+          node.callee.object.name === directTxnHandle
         ) {
           return;
         }
@@ -207,7 +275,7 @@ export const noUntransactedMigrationRule = defineRule({
           return;
         }
 
-        if (isDdlAndVersionInsideSameTransaction(sql)) {
+        if (isDdlAndVersionInsideSameTransaction(cleanSql)) {
           return;
         }
 
@@ -216,11 +284,6 @@ export const noUntransactedMigrationRule = defineRule({
           messageId: "untransacted",
           node: arg ?? node,
         });
-      },
-      "CallExpression:exit"(node) {
-        if (getTxnHandleName(node)) {
-          activeTxnHandles.pop();
-        }
       },
     };
   },

@@ -187,7 +187,7 @@ export const bad = [fs, View];
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
 
-  it("flags commented BEGIN/COMMIT migrations, type-only a11y actionName, and bare/expression-bodied void haptics", async () => {
+  it("flags SQL string-literal dashes, wrong-connection exclusive txn, type-only/hoisted a11y handlers, and bare/void haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -195,23 +195,31 @@ export const bad = [fs, View];
         `import * as Haptics from "expo-haptics";
 import { Pressable } from "react-native";
 
-export const migrate = async (db: {
-  execAsync: (sql: string) => Promise<void>;
-}) => {
+interface SqliteDb {
+  readonly execAsync: (sql: string) => Promise<void>;
+  readonly withExclusiveTransactionAsync: (fn: () => Promise<void>) => Promise<void>;
+}
+
+export const migrate = async (db: SqliteDb) => {
   await db.execAsync(\`
-    -- BEGIN;
-    ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE contacts (note TEXT DEFAULT '--');
     PRAGMA user_version = 7;
-    -- COMMIT;
   \`);
+
+  await db.withExclusiveTransactionAsync(async () => {
+    await db.execAsync(\`
+      ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 8;
+    \`);
+  });
 };
 
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleNamed = (event: {
-    readonly nativeEvent: { readonly actionName: string };
-  }) => {
-    Haptics.selectionAsync();
-    if (event.nativeEvent) {
+  const handleCast = (event: unknown) => {
+    const typed = event as { readonly actionName: string };
+
+    if (typed) {
+      Haptics.selectionAsync();
       onToggle();
     }
   };
@@ -219,22 +227,30 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
   return (
     <>
       <Pressable
-        onAccessibilityAction={handleNamed}
+        onAccessibilityAction={handleCast}
         onPress={() => void Haptics.selectionAsync()}
       />
+      <Pressable onAccessibilityAction={handleHoisted} />
     </>
   );
+
+  function handleHoisted() {
+    onToggle();
+  }
 };
 `
       )
     );
 
-    assert.ok(
-      codes.includes("qop(no-untransacted-migration)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(no-untransacted-migration)").length,
+      2,
       `got: ${codes.join(",")}`
     );
-    assert.ok(
-      codes.includes("qop(require-accessibility-action-name)"),
+    assert.equal(
+      codes.filter((c) => c === "qop(require-accessibility-action-name)")
+        .length,
+      2,
       `got: ${codes.join(",")}`
     );
     assert.equal(
@@ -244,7 +260,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     );
   });
 
-  it("allows BEGIN..COMMIT, withTransactionAsync, withExclusiveTransactionAsync, body-checked a11y handlers, and caught haptics", async () => {
+  it("allows BEGIN..COMMIT, withTransactionAsync, withExclusiveTransactionAsync, destructured a11y handlers, and caught haptics", async () => {
     const codes = await Effect.runPromise(
       lintFixture(
         "mobile/src",
@@ -284,10 +300,12 @@ export const migrate = async (db: SqliteDb) => {
 };
 
 export const Row = ({ onToggle }: { onToggle: () => void }) => {
-  const handleNamed = (event: {
+  const handleDestructured = ({
+    nativeEvent: { actionName: action },
+  }: {
     readonly nativeEvent: { readonly actionName: string };
   }) => {
-    if (event.nativeEvent.actionName === "pin") {
+    if (action === "pin") {
       void Haptics.selectionAsync().catch(() => {
         // Best-effort haptics.
       });
@@ -295,7 +313,7 @@ export const Row = ({ onToggle }: { onToggle: () => void }) => {
     }
   };
 
-  return <Pressable onAccessibilityAction={handleNamed} />;
+  return <Pressable onAccessibilityAction={handleDestructured} />;
 };
 `
       )

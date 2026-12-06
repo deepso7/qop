@@ -41,12 +41,17 @@ const unwrapCallback = (init: ESTree.Expression | null): FnNode | null => {
   return null;
 };
 
-/** Require `onAccessibilityAction` handlers to inspect `actionName` in their body instead of firing unconditionally. */
+interface ScopeFrame {
+  readonly locals: Map<string, FnNode>;
+  readonly refs: { readonly name: string; readonly node: ESTree.Node }[];
+}
+
+/** Require `onAccessibilityAction` handlers to read `actionName` at runtime (member access or destructuring). */
 export const requireAccessibilityActionNameRule = defineRule({
   meta: {
     docs: {
       description:
-        "Require onAccessibilityAction handlers (inline or lexically scoped local function references) to inspect actionName in the handler body.",
+        "Require onAccessibilityAction handlers to access or destructure actionName at runtime.",
     },
     messages: {
       missingActionCheck:
@@ -55,27 +60,23 @@ export const requireAccessibilityActionNameRule = defineRule({
     type: "problem",
   },
   create(context) {
-    const scopeStack: Map<string, FnNode>[] = [new Map()];
+    const fnStack: FnNode[] = [];
+    const fnChecksActionName = new WeakSet<FnNode>();
+    const scopeStack: ScopeFrame[] = [{ locals: new Map(), refs: [] }];
 
-    const pushScope = () => {
-      scopeStack.push(new Map());
-    };
-
-    const popScope = () => {
-      scopeStack.pop();
-    };
-
-    const recordLocal = (name: string, fn: FnNode) => {
-      const current = scopeStack.at(-1);
-
-      if (current) {
-        current.set(name, fn);
+    const markEnclosingFunctions = () => {
+      for (const fn of fnStack) {
+        fnChecksActionName.add(fn);
       }
     };
 
-    const resolveLocal = (name: string): FnNode | null => {
+    const pushScope = () => {
+      scopeStack.push({ locals: new Map(), refs: [] });
+    };
+
+    const resolveInAncestors = (name: string): FnNode | null => {
       for (let i = scopeStack.length - 1; i >= 0; i -= 1) {
-        const found = scopeStack[i]?.get(name);
+        const found = scopeStack[i]?.locals.get(name);
 
         if (found) {
           return found;
@@ -85,17 +86,48 @@ export const requireAccessibilityActionNameRule = defineRule({
       return null;
     };
 
-    const hasActionNameCheck = (fn: FnNode): boolean =>
-      fn.params.length > 0 &&
-      context.sourceCode
-        .getTokens(fn.body)
-        .some(
-          (token) => token.type === "Identifier" && token.value === "actionName"
-        );
+    const popScope = () => {
+      const frame = scopeStack.pop();
+
+      if (!frame) {
+        return;
+      }
+
+      const parent = scopeStack.at(-1);
+
+      for (const ref of frame.refs) {
+        const local = frame.locals.get(ref.name);
+
+        if (local) {
+          if (local.params.length === 0 || !fnChecksActionName.has(local)) {
+            context.report({
+              messageId: "missingActionCheck",
+              node: ref.node,
+            });
+          }
+        } else if (parent) {
+          parent.refs.push(ref);
+        }
+      }
+    };
+
+    const recordLocal = (name: string, fn: FnNode) => {
+      scopeStack.at(-1)?.locals.set(name, fn);
+    };
+
+    const enterFn = (node: FnNode) => {
+      fnStack.push(node);
+      pushScope();
+    };
+
+    const exitFn = () => {
+      popScope();
+      fnStack.pop();
+    };
 
     return {
-      ArrowFunctionExpression: pushScope,
-      "ArrowFunctionExpression:exit": popScope,
+      ArrowFunctionExpression: enterFn,
+      "ArrowFunctionExpression:exit": exitFn,
       BlockStatement: pushScope,
       "BlockStatement:exit": popScope,
       FunctionDeclaration(node) {
@@ -103,11 +135,11 @@ export const requireAccessibilityActionNameRule = defineRule({
           recordLocal(node.id.name, node);
         }
 
-        pushScope();
+        enterFn(node);
       },
-      "FunctionDeclaration:exit": popScope,
-      FunctionExpression: pushScope,
-      "FunctionExpression:exit": popScope,
+      "FunctionDeclaration:exit": exitFn,
+      FunctionExpression: enterFn,
+      "FunctionExpression:exit": exitFn,
       VariableDeclarator(node) {
         if (node.id.type !== "Identifier") {
           return;
@@ -117,6 +149,29 @@ export const requireAccessibilityActionNameRule = defineRule({
 
         if (fn) {
           recordLocal(node.id.name, fn);
+        }
+      },
+      MemberExpression(node) {
+        if (
+          !node.computed &&
+          node.property.type === "Identifier" &&
+          node.property.name === "actionName"
+        ) {
+          markEnclosingFunctions();
+        }
+      },
+      ObjectPattern(node) {
+        for (const prop of node.properties) {
+          if (
+            prop.type === "Property" &&
+            !prop.computed &&
+            prop.key.type === "Identifier" &&
+            prop.key.name === "actionName"
+          ) {
+            markEnclosingFunctions();
+
+            return;
+          }
         }
       },
       JSXAttribute(node) {
@@ -130,27 +185,46 @@ export const requireAccessibilityActionNameRule = defineRule({
 
         const expr = node.value.expression;
 
+        if (expr.type === "Identifier") {
+          scopeStack.at(-1)?.refs.push({ name: expr.name, node: expr });
+        }
+      },
+      "JSXAttribute:exit"(node) {
         if (
-          expr.type === "ArrowFunctionExpression" ||
-          expr.type === "FunctionExpression"
+          node.name.type !== "JSXIdentifier" ||
+          node.name.name !== "onAccessibilityAction" ||
+          node.value?.type !== "JSXExpressionContainer"
         ) {
-          if (!hasActionNameCheck(expr)) {
-            context.report({
-              messageId: "missingActionCheck",
-              node: expr,
-            });
-          }
-
           return;
         }
 
-        if (expr.type === "Identifier") {
-          const fn = resolveLocal(expr.name);
+        const expr = node.value.expression;
 
-          if (fn && !hasActionNameCheck(fn)) {
+        if (
+          (expr.type === "ArrowFunctionExpression" ||
+            expr.type === "FunctionExpression") &&
+          (expr.params.length === 0 || !fnChecksActionName.has(expr))
+        ) {
+          context.report({
+            messageId: "missingActionCheck",
+            node: expr,
+          });
+        }
+      },
+      "Program:exit"() {
+        const [root] = scopeStack;
+
+        if (!root) {
+          return;
+        }
+
+        for (const ref of root.refs) {
+          const fn = resolveInAncestors(ref.name);
+
+          if (fn && (fn.params.length === 0 || !fnChecksActionName.has(fn))) {
             context.report({
               messageId: "missingActionCheck",
-              node: expr,
+              node: ref.node,
             });
           }
         }
