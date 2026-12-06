@@ -8,7 +8,7 @@
   "type": "module",
   "scripts": {
     "clean": "./scripts/clean.sh",
-    "check": "ultracite check && pnpm check:packages && pnpm typecheck",
+    "check": "ultracite check && pnpm check:docs && pnpm check:lint-rules && pnpm check:packages && pnpm typecheck",
     "check:contracts": "forge fmt --root contracts --check && forge lint --root contracts && forge test --root contracts --force",
     "check:docs": "node scripts/check-agent-docs.ts",
     "check:lint-rules": "node --test tools/oxlint/qop/rules.test.ts",

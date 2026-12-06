@@ -39,11 +39,11 @@ minimumReleaseAgeExclude:
 
 permissions:
   blume:
-    skills: true
+    skills: false
   drizzle-kit:
-    skills: true
+    skills: false
   expo-sqlite:
-    skills: true
+    skills: false
   ultracite:
     skills: false
   workerd:

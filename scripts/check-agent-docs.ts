@@ -261,7 +261,16 @@ const program = Effect.gen(function* () {
   }
 
   const hasReposDir = yield* fileExists(path.join(REPO_ROOT, ".repos"));
-  const docs = yield* listTrackedDocs;
+  const trackedDocs = yield* listTrackedDocs;
+
+  const docs = (yield* Effect.all(
+    trackedDocs.map((doc) =>
+      fileExists(path.join(REPO_ROOT, doc)).pipe(
+        Effect.map((exists) => (exists ? doc : null))
+      )
+    ),
+    { concurrency: 8 }
+  )).filter((doc): doc is string => doc !== null);
 
   const results = yield* Effect.all(
     docs.map((doc) =>

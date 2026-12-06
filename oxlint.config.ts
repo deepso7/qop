@@ -8,7 +8,6 @@ export default defineConfig({
   extends: [core, react, tanstack, antiSlop],
   ignorePatterns: [
     ...(core.ignorePatterns ?? []),
-    ".agents/skills/**",
     ".claude/**",
     "contracts/lib/**",
     "mobile/scripts/**",
@@ -97,7 +96,10 @@ export default defineConfig({
         "qop/no-rn-falsy-and": "error",
         "qop/no-rn-raw-text": "error",
         "qop/no-scroll-state-update": "error",
+        "qop/no-unhandled-haptics": "error",
+        "qop/no-untransacted-migration": "error",
         "qop/no-with-uniwind-builtin": "error",
+        "qop/require-accessibility-action-name": "error",
         "react/forbid-elements": [
           "error",
           {

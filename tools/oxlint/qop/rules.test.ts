@@ -169,4 +169,79 @@ export const bad = [fs, View];
 
     assert.equal(restrictedCount, 2, `got: ${codes.join(",")}`);
   });
+
+  it("flags untransacted SQLite migrations, unguarded accessibility actions, and bare void haptics", async () => {
+    const codes = await Effect.runPromise(
+      lintFixture(
+        "mobile/src/__oxlint_fixture_ablation__/bad.tsx",
+        `import * as Haptics from "expo-haptics";
+import { Pressable } from "react-native";
+
+export const migrate = async (db: { execAsync: (sql: string) => Promise<void> }) => {
+  await db.execAsync(\`
+    ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    PRAGMA user_version = 7;
+  \`);
+};
+
+export const Row = ({ onToggle }: { onToggle: () => void }) => (
+  <Pressable
+    onAccessibilityAction={() => {
+      void Haptics.selectionAsync();
+      onToggle();
+    }}
+  />
+);
+`
+      )
+    );
+
+    assert.ok(
+      codes.includes("qop(no-untransacted-migration)"),
+      `got: ${codes.join(",")}`
+    );
+    assert.ok(
+      codes.includes("qop(require-accessibility-action-name)"),
+      `got: ${codes.join(",")}`
+    );
+    assert.ok(
+      codes.includes("qop(no-unhandled-haptics)"),
+      `got: ${codes.join(",")}`
+    );
+  });
+
+  it("allows transacted migrations, actionName-checked handlers, and caught haptics", async () => {
+    const codes = await Effect.runPromise(
+      lintFixture(
+        "mobile/src/__oxlint_fixture_ablation_good__/good.tsx",
+        `import * as Haptics from "expo-haptics";
+import { Pressable } from "react-native";
+
+export const migrate = async (db: { execAsync: (sql: string) => Promise<void> }) => {
+  await db.execAsync(\`
+    BEGIN;
+    ALTER TABLE contacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    PRAGMA user_version = 7;
+    COMMIT;
+  \`);
+};
+
+export const Row = ({ onToggle }: { onToggle: () => void }) => (
+  <Pressable
+    onAccessibilityAction={(event) => {
+      if (event.nativeEvent.actionName === "pin") {
+        void Haptics.selectionAsync().catch(() => {
+          // Best-effort haptics.
+        });
+        onToggle();
+      }
+    }}
+  />
+);
+`
+      )
+    );
+
+    assert.deepEqual(codes, []);
+  });
 });
