@@ -6,7 +6,7 @@ import {
   inspectChatEnvelope,
   MAX_CHAT_ENVELOPE_BYTES,
 } from "../src/chat-envelope.ts";
-import { encodeFrame } from "../src/chat-wire.ts";
+import { encodeFrame, MAX_CHAT_PAYLOAD_BYTES } from "../src/chat-wire.ts";
 
 const frame = {
   fromHandle: "alice",
@@ -95,6 +95,23 @@ it("rejects wrong signers, tampering, plaintext, invalid keys, and malformed env
   await expect(bob.cipher.open(envelope, new Uint8Array(16))).rejects.toThrow(
     "Chat envelope does not authenticate these devices"
   );
+});
+
+it("pins the 177-byte envelope wire overhead and field byte offsets", async () => {
+  // Version (1) + sender (32) + recipient (32) + HPKE enc (32) + AEAD tag (16) + Ed25519 sig (64).
+  const expectedOverhead = 1 + 32 + 32 + 32 + 16 + 64;
+  expect(expectedOverhead).toBe(177);
+  expect(MAX_CHAT_ENVELOPE_BYTES - MAX_CHAT_PAYLOAD_BYTES).toBe(
+    expectedOverhead
+  );
+
+  const plaintext = encodeFrame(frame);
+  const envelope = await alice.cipher.seal(frame, bob.key);
+
+  expect(envelope.length).toBe(plaintext.length + expectedOverhead);
+  expect(envelope[0]).toBe(1);
+  expect(envelope.subarray(1, 33)).toEqual(alice.key);
+  expect(envelope.subarray(33, 65)).toEqual(bob.key);
 });
 
 it("does not require Web Crypto beyond secure random bytes", async () => {

@@ -188,6 +188,9 @@ importers:
       '@shadcn/lint':
         specifier: 0.2.5
         version: 0.2.5
+      effect:
+        specifier: 'catalog:'
+        version: 4.1.4
       oxfmt:
         specifier: 0.79.0
         version: 0.79.0(@astrojs/compiler-rs@0.5.3)
